@@ -1598,6 +1598,10 @@ def download_csv(request: Request, conn: DB, sql: Annotated[str, Form()], user=n
         return queries_page(request, conn, user, sql=sql, error=str(e).splitlines()[0])
 
     def chunks():
+        # cur has to stay referenced until this generator finishes. Starlette
+        # iterates it only after the endpoint returns, and the connection tracks
+        # cursors in a weak set, so an unreferenced cursor is collected and
+        # Cursor.__del__ closes the Arrow reader before the first batch.
         buf = io.BytesIO()
         try:
             w = pacsv.CSVWriter(buf, reader.schema)  # writes the header now
@@ -1607,7 +1611,10 @@ def download_csv(request: Request, conn: DB, sql: Annotated[str, Form()], user=n
                 buf.seek(0), buf.truncate()
             yield buf.getvalue()
         finally:
-            c.close()
+            try:
+                cur.close()
+            finally:
+                c.close()
     return StreamingResponse(chunks(), media_type="text/csv; charset=utf-8",
                              headers={"Content-Disposition": 'attachment; filename="query.csv"'})
 
