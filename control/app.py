@@ -298,7 +298,7 @@ GRANT SELECT (id, username, disabled, kind) ON control.users TO {role};  -- not 
 GRANT SELECT (user_id, role) ON control.user_roles TO {role};
 GRANT SELECT (name, permissions) ON control.roles TO {role};
 GRANT SELECT (role, schema_name, table_name, privilege) ON control.data_grants TO {role};
-GRANT SELECT ON control.connector_grants TO {role};
+GRANT SELECT (role, connector) ON control.connector_grants TO {role};
 GRANT SELECT (name, role, enabled) ON control.connectors TO {role};  -- not their options or secrets
 GRANT UPDATE (last_used_at) ON control.api_tokens TO {role};
 GRANT INSERT ON control.statement_log TO {role};
