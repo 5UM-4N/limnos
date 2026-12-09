@@ -197,6 +197,11 @@ networkPolicy:
     # - ipBlock: {cidr: 10.0.12.0/24}
   s3:
     to: []
+  # Extra egress rules for the Quack servers: the databases of the PostgreSQL source connectors they
+  # mount. Empty: connectors can't be reached while network policies are on.
+  connectorEgress: []
+    # - to: [{ipBlock: {cidr: 10.0.20.0/24}}]
+    #   ports: [{port: 5432}]
   # Extra egress rules for dbt workers: the Git servers they fetch projects from.
   workerEgress:
     - ports: [{port: 443}, {port: 22}, {port: 80}, {port: 9418}]

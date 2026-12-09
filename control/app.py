@@ -246,7 +246,7 @@ CREATE TABLE IF NOT EXISTS control.schedules (
     created_at  timestamptz NOT NULL DEFAULT now()
 );
 -- External systems mounted as DuckDB catalogs named after them. The secret is a Fernet token (CONNECTOR_KEY)
--- of a JSON object; only the control plane reads it, never the gateway.
+-- of a JSON object; the control plane and the Quack servers (which mount them) read it, never the gateway.
 CREATE TABLE IF NOT EXISTS control.connectors (
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name       text NOT NULL UNIQUE CHECK (name ~ '^[a-z_][a-z0-9_]{0,62}$'
@@ -258,6 +258,12 @@ CREATE TABLE IF NOT EXISTS control.connectors (
     enabled    boolean NOT NULL DEFAULT true,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
+);
+-- Lets a role's users read a source connector's whole catalog through the gateway.
+CREATE TABLE IF NOT EXISTS control.connector_grants (
+    role      text NOT NULL REFERENCES control.roles (name) ON DELETE CASCADE,
+    connector text NOT NULL REFERENCES control.connectors (name) ON DELETE CASCADE,
+    PRIMARY KEY (role, connector)
 );
 CREATE TABLE IF NOT EXISTS control.saved_queries (  -- the Queries page's saved statements, each user's own
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -292,6 +298,8 @@ GRANT SELECT (id, username, disabled, kind) ON control.users TO {role};  -- not 
 GRANT SELECT (user_id, role) ON control.user_roles TO {role};
 GRANT SELECT (name, permissions) ON control.roles TO {role};
 GRANT SELECT (role, schema_name, table_name, privilege) ON control.data_grants TO {role};
+GRANT SELECT ON control.connector_grants TO {role};
+GRANT SELECT (name, role, enabled) ON control.connectors TO {role};  -- not their options or secrets
 GRANT UPDATE (last_used_at) ON control.api_tokens TO {role};
 GRANT INSERT ON control.statement_log TO {role};
 GRANT INSERT, UPDATE ON control.gateways TO {role};
@@ -1225,8 +1233,10 @@ def connectors_page(request, conn, user, editing=None):
 @app.post("/connectors")
 def create_connector(request: Request, conn: DB, fields: Fields, user=need("connectors.manage")):
     name, ctype, role = (fields.get(k, "").strip() for k in ("name", "type", "role"))
-    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", name) or name in RESERVED_CATALOGS:
-        bad("The name must be lowercase letters, digits and underscores, and not " + ", ".join(RESERVED_CATALOGS))
+    # Not starting with _: DuckLake's own catalog database is attached as __ducklake_metadata_lake.
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", name) or name in RESERVED_CATALOGS:
+        bad("The name must be lowercase letters, digits and underscores, starting with a letter, and not "
+            + ", ".join(RESERVED_CATALOGS))
     if ctype not in CONNECTOR_TYPES:
         bad("Choose a connector type: " + ", ".join(CONNECTOR_TYPES))
     if role not in ("source", "destination"):
@@ -1870,10 +1880,14 @@ def clean_permissions(perms):
 def roles(request: Request, conn: DB, user=need("users.manage")):
     grants = conn.execute("SELECT id, role, schema_name, table_name, privilege FROM control.data_grants "
                           "ORDER BY role, schema_name, table_name NULLS FIRST, privilege").fetchall()
+    sources = conn.execute("SELECT g.role, g.connector FROM control.connector_grants g ORDER BY 1, 2").fetchall()
     rows = all_roles(conn)
     for r in rows:
         r["grants"] = [g for g in grants if g["role"] == r["name"]]
-    return page(request, "roles.html", user, roles=rows)
+        r["sources"] = [g["connector"] for g in sources if g["role"] == r["name"]]
+    connectors = [c["name"] for c in conn.execute(
+        "SELECT name FROM control.connectors WHERE role = 'source' ORDER BY name").fetchall()]
+    return page(request, "roles.html", user, roles=rows, connectors=connectors)
 
 
 @app.post("/roles")
@@ -1929,6 +1943,30 @@ def add_grant(request: Request, conn: DB, name: str, schema: Annotated[str, Form
             raise HTTPException(409, "The role already has that grant")
         audit(conn, user["username"], "grant.add", name, schema=schema, table=table, privilege=privilege)
     return done(request, "/roles", id=row["id"])
+
+
+@app.post("/roles/{name}/connector-grants")
+def add_connector_grant(request: Request, conn: DB, name: str, connector: Annotated[str, Form()],
+                        user=need("users.manage")):
+    with conn.transaction():
+        role_or_404(conn, name)
+        if not conn.execute("SELECT 1 FROM control.connectors WHERE name = %s AND role = 'source'", [connector]).fetchone():
+            bad("Choose a source connector")
+        if not conn.execute("INSERT INTO control.connector_grants (role, connector) VALUES (%s, %s) "
+                            "ON CONFLICT DO NOTHING RETURNING role", [name, connector]).fetchone():
+            raise HTTPException(409, "The role already reads that connector")
+        audit(conn, user["username"], "grant.add", name, connector=connector, privilege="read")
+    return done(request, "/roles", ok=True)
+
+
+@app.post("/roles/{name}/connector-grants/{connector}/delete")
+def delete_connector_grant(request: Request, conn: DB, name: str, connector: str, user=need("users.manage")):
+    with conn.transaction():
+        if not conn.execute("DELETE FROM control.connector_grants WHERE role = %s AND connector = %s RETURNING role",
+                            [name, connector]).fetchone():
+            raise HTTPException(404, "No such grant")
+        audit(conn, user["username"], "grant.remove", name, connector=connector, privilege="read")
+    return done(request, "/roles", ok=True)
 
 
 @app.post("/grants/{gid}/delete")
