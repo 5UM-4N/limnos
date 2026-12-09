@@ -1,0 +1,47 @@
+{#- Filterable tables. A page that has a <table data-table> (with <thead> and <tbody>) ends with
+    {% block scripts %}{% include "tables.html" %}{% endblock %}. The table gets a filter box and sortable
+    headers; <th data-dh-filter> adds a drop-down of that column's values; <th data-orderable="false"> turns
+    sorting off for a column of buttons. Without JavaScript the table is shown as it is.
+    DataTables 3 (MIT, vendor/datatables-LICENSE.txt) is inlined because the control plane serves no static files. -#}
+<script>
+{% include "vendor/datatables-3.1.6.min.js" %}
+</script>
+<script>
+// Filters live in the URL (?q=…&status=failed), so a filtered view can be bookmarked or shared. A page's second
+// table and later prefix theirs with its number (2.q=…).
+const params = new URLSearchParams(location.search);
+const keep = () => history.replaceState(null, '', params.size ? '?' + params : location.pathname);
+document.querySelectorAll('table[data-table]').forEach((table, i) => {
+  const key = k => (i ? (i + 1) + '.' : '') + k;
+  const rows = table.tBodies[0] ? table.tBodies[0].rows.length : 0, pages = rows > 50;
+  const filters = document.createElement('div');
+  filters.className = 'dt-filters';
+  const dt = new DataTable(table, {
+    order: [], autoWidth: false, paging: pages, pageLength: 50,
+    language: {search: 'Filter rows', zeroRecords: 'No rows match the filter.'},
+    infoCallback: (s, start, end, max, total) => (total === 1 ? '1 row' : total + ' rows') + (total < max ? ' of ' + max : ''),
+    layout: {topStart: filters, topEnd: 'search', bottomStart: 'info', bottomEnd: pages ? 'paging' : null},
+    search: {search: params.get(key('q')) || ''},
+  });
+  dt.on('search.dt', () => { dt.search() ? params.set(key('q'), dt.search()) : params.delete(key('q')); keep(); });
+  dt.columns().every(function () {
+    const th = this.header();
+    if (!th.hasAttribute('data-dh-filter')) return;
+    const name = th.textContent.trim(), column = this;
+    const values = [...new Set(column.nodes().toArray().map(td => td.textContent.trim()))].filter(Boolean).sort();
+    const label = document.createElement('label'), select = document.createElement('select');
+    select.setAttribute('aria-label', 'Filter by ' + name);
+    label.append(name, ' ', select);
+    select.add(new Option('All', ''));
+    values.forEach(v => select.add(new Option(v, v)));
+    const param = key(name.toLowerCase().replace(/\W+/g, '_'));
+    const apply = () => {
+      column.search(select.value ? '^\\s*' + DataTable.util.escapeRegex(select.value) + '\\s*$' : '', true, false).draw();
+      select.value ? params.set(param, select.value) : params.delete(param); keep();
+    };
+    select.addEventListener('change', apply);
+    if (values.includes(params.get(param))) { select.value = params.get(param); apply(); }
+    filters.append(label);
+  });
+});
+</script>

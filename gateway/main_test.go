@@ -1,0 +1,137 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func TestQuote(t *testing.T) {
+	if got := quote("it's"); got != "'it''s'" {
+		t.Fatalf("quote: got %s", got)
+	}
+}
+
+// A lost Quack connection: connect opens a new instance in place of the old one and tries once
+// more, and a nil (never opened) instance is opened first. Here CONNECT always fails, as no
+// Quack server is attached, so both end UNAVAILABLE and the slot is left to be opened again.
+// check then takes the server out of rotation, and ready says no.
+func TestConnectReopens(t *testing.T) {
+	opened := 0
+	srv := &quackServer{uri: "quack:nowhere", slots: 1, open: func() (*sql.DB, error) { opened++; return sql.Open("duckdb", "") }}
+	p := newPool([]*quackServer{srv}, time.Second)
+	s := srv.free[0] // newPool opened it: the first count
+	if _, err := s.connect(context.Background(), "SELECT 1"); status.Code(err) != codes.Unavailable || s.db != nil || opened != 2 {
+		t.Fatalf("got %v, instance %v, %d opened; want UNAVAILABLE, nil, 2", err, s.db, opened)
+	}
+	opened = 0
+	if _, err := s.connect(context.Background(), "SELECT 1"); status.Code(err) != codes.Unavailable || opened != 2 {
+		t.Fatalf("nil instance: got %v, %d opened; want UNAVAILABLE, 2", err, opened)
+	}
+	p.check(context.Background())
+	if p.ready() || !srv.down || len(srv.free) != 1 {
+		t.Fatal("ready without a Quack server, or it stayed in rotation, or the slot wasn't handed back")
+	}
+	if _, err := p.acquire(context.Background()); status.Code(err) != codes.Unavailable {
+		t.Fatalf("no server up: got %v, want UNAVAILABLE", err)
+	}
+	srv.open = func() (*sql.DB, error) { return nil, errors.New("connection refused") }
+	if _, err := s.connect(context.Background(), "SELECT 1"); status.Code(err) != codes.Unavailable || strings.Contains(err.Error(), "refused") {
+		t.Fatalf("server down: got %v, want UNAVAILABLE without details", err)
+	}
+}
+
+// Queries go to the server with the most free slots, ties taking turns; when every slot is busy
+// they wait, oldest first, and a slot handed back goes to the oldest. A server out of rotation
+// gets nothing, and waiting queries fail UNAVAILABLE once no server is left.
+func TestPoolSpreads(t *testing.T) {
+	none := func() (*sql.DB, error) { return nil, nil }
+	a, b := &quackServer{uri: "a", slots: 2, open: none}, &quackServer{uri: "b", slots: 2, open: none}
+	p := newPool([]*quackServer{a, b}, time.Second)
+	ctx := context.Background()
+	var got []string
+	var held []*slot
+	for range 4 {
+		s, err := p.acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, held = append(got, s.srv.uri), append(held, s)
+	}
+	if strings.Join(got, "") != "abab" {
+		t.Fatalf("placement %v, want alternating a, b", got)
+	}
+	if total, free := p.counts(); total != 4 || free != 0 {
+		t.Fatalf("counts %d, %d; want 4 total, 0 free", total, free)
+	}
+	waited := make(chan *slot)
+	go func() { s, _ := p.acquire(ctx); waited <- s }()
+	for p.mu.Lock(); len(p.waiters) == 0; p.mu.Lock() {
+		p.mu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+	p.mu.Unlock()
+	p.release(held[1]) // a slot of b
+	if s := <-waited; s != held[1] {
+		t.Fatal("the waiting query didn't get the slot handed back")
+	}
+	p.release(held[1])
+	p.release(held[0])
+	p.release(held[2])
+	p.setDown(a, true, errors.New("gone"))
+	if s, _ := p.acquire(ctx); s == nil || s.srv != b {
+		t.Fatal("a server out of rotation got a query")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := p.acquire(cctx); status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("all of b busy: got %v, want the client's deadline", err)
+	}
+	go func() { _, err := p.acquire(ctx); waited <- &slot{srv: &quackServer{uri: status.Code(err).String()}} }()
+	for p.mu.Lock(); len(p.waiters) == 0; p.mu.Lock() {
+		p.mu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+	p.mu.Unlock()
+	p.setDown(b, true, errors.New("gone"))
+	if s := <-waited; s.srv.uri != codes.Unavailable.String() {
+		t.Fatalf("waiting when the last server left: got %s, want Unavailable", s.srv.uri)
+	}
+}
+
+// A live statement is listed until it finishes. A kill cancels its context and becomes its
+// error, naming who killed it; a statement that ends by itself keeps its own outcome.
+func TestLiveKill(t *testing.T) {
+	l := &live{queries: map[string]*liveQuery{}}
+	ctx, lq := l.track(context.Background(), "SELECT 1")
+	if _, list := l.snapshot(nil); !strings.Contains(string(list), `"sql":"SELECT 1"`) || !strings.Contains(string(list), `"state":"queued"`) {
+		t.Fatalf("waiting for a slot: %s", list)
+	}
+	onSlot(ctx, &slot{srv: &quackServer{uri: "quack:q-1:9494"}, db: &sql.DB{}})
+	if _, list := l.snapshot(nil); !strings.Contains(string(list), `"state":"running"`) || !strings.Contains(string(list), `"quack":"quack:q-1:9494"`) {
+		t.Fatalf("with a slot: %s", list)
+	}
+	onSlot(ctx, nil) // handed back: a kill now only cancels the context
+	l.cancel("no such id", "jane")
+	if ctx.Err() != nil {
+		t.Fatal("a kill of another statement cancelled this one")
+	}
+	l.cancel(lq.id, "jane")
+	<-ctx.Done()
+	if err := l.finish(ctx, lq, ctx.Err()); status.Code(err) != codes.Aborted || !strings.Contains(err.Error(), "killed by jane") {
+		t.Fatalf("killed: got %v, want ABORTED naming jane", err)
+	}
+	if stats, list := l.snapshot(nil); string(list) != "[]" || !strings.Contains(string(stats), `"failed":1`) {
+		t.Fatalf("after it finished: %s %s", stats, list)
+	}
+	ctx, lq = l.track(context.Background(), "SELECT 2")
+	if err := l.finish(ctx, lq, nil); err != nil {
+		t.Fatalf("finished by itself: %v", err)
+	}
+}

@@ -1,0 +1,12 @@
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+
+# Local credentials for the dev stack (copy from .env.example).
+deploy/compose/.env
+
+# Python bytecode caches
+__pycache__/
+
+# Development CA certificate written by `make ca`.
+deploy/compose/ca.pem
+*.egg-info/

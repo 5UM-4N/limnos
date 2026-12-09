@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230B2A33'/%3E%3Cpath d='M32 12V22' stroke='%23EAF4F3' stroke-width='4'/%3E%3Cpath d='M32 40L32 25A15 15 0 0 1 47 40Z' fill='%23EAF4F3'/%3E%3Cpath d='M32 40L32 55A15 15 0 0 1 17 40Z' fill='%23EAF4F3'/%3E%3Ccircle cx='32' cy='40' r='17' fill='none' stroke='%23EAF4F3' stroke-width='4'/%3E%3Ccircle cx='32' cy='11' r='5.5' fill='%23E0A84F'/%3E%3C/svg%3E">
+{% block head %}{% endblock %}
+<title>{% block title %}{% endblock %} · Limnos</title>
+<script>if (localStorage.theme) document.documentElement.dataset.theme = localStorage.theme;</script>
+<script>try { if (!sessionStorage.getItem('limnos:splash')) document.documentElement.classList.add('splashing'); } catch (e) {}</script>
+<style>
+{% include "design.css" %}
+</style>
+</head>
+{% macro lockup() %}<svg viewBox="0 0 209 64" aria-hidden="true"><path d="M10 14H54" style="stroke:var(--dh-accent)" stroke-width="1.5" stroke-linecap="round" stroke-opacity=".7"/><path d="M32 14V21.5" stroke="currentColor" stroke-width="2.25"/><path d="M32 38L32 23.75A14.25 14.25 0 0 1 46.25 38Z" fill="currentColor"/><path d="M32 38L32 52.25A14.25 14.25 0 0 1 17.75 38Z" fill="currentColor"/><circle cx="32" cy="38" r="16" fill="none" stroke="currentColor" stroke-width="2.5"/><circle cx="32" cy="14" r="3.5" fill="#E0A84F"/><path transform="translate(80 48) scale(0.044818)" fill="currentColor" d="M66 0L66 -714L156 -714L156 0L66 0ZM289 0L289 -475L379 -475L379 0L289 0ZM334 -570Q309 -570 293 -586.5Q277 -603 277 -628Q277 -652 293 -668.5Q309 -685 334 -685Q359 -685 375 -668.5Q391 -652 391 -628Q391 -603 375 -586.5Q359 -570 334 -570ZM512 0L512 -475L602 -475L602 0L512 0ZM833 0L833 -287Q833 -340 800.5 -370.5Q768 -401 719 -401Q686 -401 660 -387Q634 -373 618 -348Q602 -323 602 -288L565 -306Q565 -360 588.5 -400Q612 -440 653 -462.5Q694 -485 745 -485Q795 -485 835.5 -463Q876 -441 899.5 -401Q923 -361 923 -306L923 0L833 0ZM1154 0L1154 -287Q1154 -340 1121.5 -370.5Q1089 -401 1041 -401Q1008 -401 981.5 -387Q955 -373 939 -348Q923 -323 923 -288L872 -306Q875 -361 901.5 -400.5Q928 -440 970 -462.5Q1012 -485 1062 -485Q1114 -485 1155 -463Q1196 -441 1220.5 -401Q1245 -361 1245 -305L1245 0L1154 0ZM1703 0L1703 -277Q1703 -331 1669 -366Q1635 -401 1581 -401Q1545 -401 1517 -385Q1489 -369 1473 -341Q1457 -313 1457 -277L1420 -298Q1420 -352 1444 -394Q1468 -436 1511 -460.5Q1554 -485 1608 -485Q1662 -485 1703.5 -458Q1745 -431 1769 -387.5Q1793 -344 1793 -295L1793 0L1703 0ZM1367 0L1367 -475L1457 -475L1457 0L1367 0ZM2132 10Q2062 10 2006 -23Q1950 -56 1917 -112.5Q1884 -169 1884 -239Q1884 -308 1917 -363.5Q1950 -419 2006 -452Q2062 -485 2132 -485Q2201 -485 2257.5 -452.5Q2314 -420 2347 -364Q2380 -308 2380 -239Q2380 -169 2347 -112.5Q2314 -56 2257.5 -23Q2201 10 2132 10ZM2132 -77Q2177 -77 2212 -98Q2247 -119 2267 -155.5Q2287 -192 2287 -239Q2287 -285 2266.5 -321Q2246 -357 2211.5 -377.5Q2177 -398 2132 -398Q2087 -398 2052 -377.5Q2017 -357 1997 -321Q1977 -285 1977 -239Q1977 -192 1997 -155.5Q2017 -119 2052 -98Q2087 -77 2132 -77ZM2632 10Q2592 10 2556.5 -0.5Q2521 -11 2491 -30.5Q2461 -50 2439 -77L2497 -135Q2523 -103 2557 -87.5Q2591 -72 2633 -72Q2675 -72 2698 -86.5Q2721 -101 2721 -127Q2721 -153 2702.5 -167.5Q2684 -182 2655 -191.5Q2626 -201 2593.5 -210.5Q2561 -220 2532 -235Q2503 -250 2484.5 -276Q2466 -302 2466 -345Q2466 -388 2487 -419.5Q2508 -451 2545.5 -468Q2583 -485 2636 -485Q2692 -485 2735.5 -465.5Q2779 -446 2807 -407L2749 -349Q2729 -375 2699.5 -389Q2670 -403 2633 -403Q2594 -403 2573.5 -389.5Q2553 -376 2553 -352Q2553 -328 2571 -315Q2589 -302 2618.5 -293Q2648 -284 2680 -274.5Q2712 -265 2741 -249Q2770 -233 2788.5 -206Q2807 -179 2807 -135Q2807 -68 2759.5 -29Q2712 10 2632 10Z"/></svg>{% endmacro %}
+{% macro brand() %}<a class="brand" href="/" aria-label="Limnos home">{{ lockup() }}</a>{% endmacro %}
+{# NAAICO, the company behind Limnos: six letter tiles, styled in design.css. #}
+{% macro naaico() %}<span class="naaico" role="img" aria-label="NAAICO">{% for l in "NAAICO" %}<span aria-hidden="true">{{ l }}</span>{% endfor %}</span>{% endmacro %}
+<body class="{{ 'app' if me else 'auth' }}">
+<div class="splash" aria-hidden="true">{{ naaico() }}<div class="splash-product">{{ lockup() }}</div></div>
+<a class="skip" href="#main">Skip to content</a>
+{% if me %}
+{% set here = request.url.path %}
+<aside class="sidebar">
+  {{ brand() }}
+  <nav aria-label="Main">
+    {% for group, links in [
+         ('Data', [('/', 'Overview', true), ('/workers', 'Workers', true), ('/projects', 'Projects', true), ('/runs', 'Runs', true), ('/lake', 'Lake', true),
+                   ('/queries', 'Queries', 'sql.run' in me.perms)]),
+         ('Access', [('/connect', 'Connect', 'sql.run' in me.perms), ('/tokens', 'SQL tokens', 'sql.run' in me.perms or 'users.manage' in me.perms),
+                     ('/users', 'Users', 'users.manage' in me.perms), ('/roles', 'Roles', 'users.manage' in me.perms)]),
+         ('Admin', [('/connectors', 'Connectors', 'connectors.manage' in me.perms),
+                    ('/audit', 'Audit log', 'audit.view' in me.perms),
+                    ('/settings', 'Settings', 'projects.manage' in me.perms or 'users.manage' in me.perms)])] %}
+    {% set shown = links | selectattr(2) | list %}
+    {% if shown %}
+    <div class="nav-group"><span>{{ group }}</span>
+      {% for href, text, _ in shown %}
+      <a href="{{ href }}"{% if here == href or (href != '/' and here.startswith(href + '/')) %} aria-current="page"{% endif %}>{{ text }}</a>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% endfor %}
+  </nav>
+  <a class="made-by" href="https://naaico.com" target="_blank" rel="noopener">{{ naaico() }}</a>
+</aside>
+<div>
+<header class="topbar">
+  <button type="button" class="palette-open" aria-keyshortcuts="Meta+K Control+K">Go to… <kbd>⌘K</kbd></button>
+  <form method="post" action="/logout">
+    <select class="theme" aria-label="Colour theme"><option value="">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select>
+    <span class="muted">{{ me.username }}</span> <a href="/password">Password</a> <button>Sign out</button></form>
+</header>
+{% endif %}
+<main id="main">
+{% if not me %}{{ brand() }}{% endif %}
+{% block main %}{% endblock %}
+</main>
+{% if me %}</div>
+<dialog id="palette" aria-label="Go to">
+  <input type="search" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list"
+         aria-label="Go to a page, a table, or a run number" placeholder="Page, table, or run number" autocomplete="off">
+  <ul id="palette-list" role="listbox" aria-label="Results"></ul>
+</dialog>
+{% endif %}
+<script>
+  // On a phone the nav is one scrolling row: bring the current page into view.
+  document.querySelector('nav [aria-current]')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+  // A button with data-confirm asks before its form is sent: what it does can't be undone.
+  // The startup splash, NAAICO then Limnos, plays once per browser session; a click skips it.
+  if (document.documentElement.classList.contains('splashing')) {
+    try { sessionStorage.setItem('limnos:splash', '1'); } catch (e) {}
+    const splash = document.querySelector('.splash');
+    const end = () => document.documentElement.classList.remove('splashing');
+    splash.addEventListener('click', end);
+    splash.addEventListener('animationend', e => { if (e.target === splash) end(); });
+  }
+  document.addEventListener('submit', e => { const m = e.submitter && e.submitter.dataset.confirm; if (m && !confirm(m)) e.preventDefault(); });
+</script>
+{% if me %}<script>
+  // Go to (⌘K or Ctrl+K): jump to a page from the sidebar, a lake table, or a run by its number.
+  (() => {
+    const dlg = document.getElementById('palette'), input = dlg.querySelector('input'), list = dlg.querySelector('ul');
+    const items = [...document.querySelectorAll('.sidebar nav a')].map(a => ({label: a.textContent.trim(), hint: 'Page', href: a.getAttribute('href')}));
+    let tables, shown = [], at = 0;
+    const loadTables = () => tables ??= fetch('/lake', {headers: {Accept: 'application/json'}})
+      .then(r => r.ok ? r.json() : {tables: []}).catch(() => ({tables: []}))
+      .then(d => (d.tables || []).filter(t => t.kind === 'table').map(t => ({label: `${t.schema_name}.${t.table_name}`, hint: 'Table',
+        href: `/lake/${encodeURIComponent(t.schema_name)}/${encodeURIComponent(t.table_name)}`})))
+      .then(t => (tables = t, render(), t));
+    function render() {
+      const q = input.value.trim().toLowerCase(), run = q.match(/^#?(\d+)$/);
+      const pool = items.concat(Array.isArray(tables) ? tables : []);
+      shown = (run ? [{label: `Run #${run[1]}`, hint: 'Run', href: `/runs/${run[1]}`}] : []).concat(
+        pool.filter(i => i.label.toLowerCase().includes(q))
+            .sort((a, b) => !a.label.toLowerCase().startsWith(q) - !b.label.toLowerCase().startsWith(q))  // prefix matches first
+            .slice(0, 12));
+      at = Math.min(at, Math.max(shown.length - 1, 0));
+      list.replaceChildren(...shown.map((i, n) => {
+        const li = document.createElement('li');
+        li.id = `palette-${n}`; li.setAttribute('role', 'option'); li.setAttribute('aria-selected', n === at);
+        li.append(Object.assign(document.createElement('span'), {textContent: i.label}), Object.assign(document.createElement('small'), {textContent: i.hint}));
+        li.onclick = () => go(n); li.onmousemove = () => { if (at !== n) { at = n; render(); } };
+        return li;
+      }));
+      if (!shown.length) list.append(Object.assign(document.createElement('li'), {className: 'empty', textContent: 'Nothing matches'}));
+      input.setAttribute('aria-activedescendant', shown.length ? `palette-${at}` : '');
+      list.querySelector('[aria-selected=true]')?.scrollIntoView({block: 'nearest'});
+    }
+    const go = n => { if (shown[n]) location.href = shown[n].href; };
+    const open = () => { if (!dlg.open) { input.value = ''; at = 0; render(); dlg.showModal(); loadTables(); } };
+    const button = document.querySelector('.palette-open');
+    if (!/Mac|iPhone|iPad/.test(navigator.platform)) button.querySelector('kbd').textContent = 'Ctrl K';
+    button.addEventListener('click', open);
+    document.addEventListener('keydown', e => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); dlg.open ? dlg.close() : open(); } });
+    input.addEventListener('input', () => { at = 0; render(); });
+    input.addEventListener('keydown', e => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); at = (at + (e.key === 'ArrowDown' ? 1 : -1) + shown.length) % (shown.length || 1); render(); }
+      else if (e.key === 'Enter') { e.preventDefault(); go(at); }
+    });
+    dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });  // a click on the backdrop closes it
+  })();
+</script>{% endif %}
+{% block scripts %}{% endblock %}
+<script>
+  // After the page's own scripts, so filterable tables have already read dates for sorting. A page that swaps in
+  // fresh content (Workers) calls enhance() on it again.
+  const ago = new Intl.RelativeTimeFormat('en', {numeric: 'auto'});
+  function enhance(root) {
+    for (const pre of root.querySelectorAll('.copy > pre')) {
+      const b = Object.assign(document.createElement('button'), {type: 'button', textContent: 'Copy'});
+      b.addEventListener('click', async () => {
+        await navigator.clipboard.writeText(pre.textContent.trim());
+        b.textContent = 'Copied'; setTimeout(() => b.textContent = 'Copy', 1500);
+      });
+      pre.after(b);
+    }
+    // A full date and time within a week shows as "3 minutes ago" or "in 2 days"; hover for the exact UTC time.
+    for (const t of root.querySelectorAll('time')) {
+      const m = t.textContent.trim().match(/^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d(?::\d\d)?)$/);
+      if (!m) continue;
+      const at = new Date(`${m[1]}T${m[2]}Z`), s = (at - Date.now()) / 1000, a = Math.abs(s);
+      if (!(a < 7 * 86400)) continue;
+      t.dateTime = at.toISOString(); t.title = `${m[1]} ${m[2]} UTC`;
+      t.textContent = a < 45 ? 'just now' : a < 3600 ? ago.format(Math.round(s / 60), 'minute')
+                    : a < 86400 ? ago.format(Math.round(s / 3600), 'hour') : ago.format(Math.round(s / 86400), 'day');
+    }
+  }
+  enhance(document);
+  const theme = document.querySelector('select.theme');
+  if (theme) {
+    theme.value = localStorage.theme || '';
+    theme.addEventListener('change', () => {
+      if (theme.value) localStorage.theme = theme.value; else localStorage.removeItem('theme');
+      if (theme.value) document.documentElement.dataset.theme = theme.value; else delete document.documentElement.dataset.theme;
+    });
+  }
+</script>
+</body>
+</html>

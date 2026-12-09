@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Connect{% endblock %}
+{% block head %}<style>
+  .steps { padding-left: 1.25rem; } .steps > li { margin-bottom: var(--dh-s6); } .steps > li::marker { font-weight: 600; }
+  .copy pre { white-space: pre; overflow-wrap: normal; }
+</style>{% endblock %}
+{% block main %}
+<h1>Connect</h1>
+<p>SQL clients reach the lake over <a href="https://arrow.apache.org/docs/format/FlightSql.html">Arrow Flight SQL</a>, on the
+same address as this panel. Every statement is checked against your roles' grants.</p>
+<ol class="steps">
+<li><strong>Address</strong>
+  <div class="copy"><pre><code>{{ uri }}</code></pre></div></li>
+<li><strong>A token.</strong> Create one on <a href="/tokens">SQL tokens</a> and keep it in an environment variable, not in
+  a file you share: <code>export SQL_TOKEN=…</code></li>
+<li><strong>The certificate authority, if it's private.</strong> With a certificate from a public authority, such as
+  Let's Encrypt, clients need nothing and you can delete the <code>tls_root_certs</code> lines below. The development
+  stack uses its own authority: write its certificate to <code>ca.pem</code> with <code>make ca</code>.</li>
+<li><strong>A client</strong>
+  <h2>Python (ADBC)</h2>
+  <p class="muted"><code>pip install adbc-driver-flightsql pyarrow</code></p>
+  <div class="copy"><pre><code>import os
+import adbc_driver_flightsql.dbapi as flightsql
+
+conn = flightsql.connect("{{ uri }}", autocommit=True, db_kwargs={
+    "adbc.flight.sql.authorization_header": "Bearer " + os.environ["SQL_TOKEN"],
+    "adbc.flight.sql.client_option.tls_root_certs": open("ca.pem").read(),
+})
+cur = conn.cursor()
+cur.execute("SHOW ALL TABLES")
+print(cur.fetch_arrow_table())</code></pre></div>
+
+  <h2>dbt</h2>
+  <p class="muted">Install the adapter from the repository's <code>dbt-drakehouse</code> folder, then add a target to <code>profiles.yml</code>:</p>
+  <div class="copy"><pre><code>my_project:
+  target: lake
+  outputs:
+    lake:
+      type: drakehouse
+      uri: {{ uri }}
+      token: "{{ '{{' }} env_var('SQL_TOKEN') {{ '}}' }}"
+      tls_root_certs: ca.pem
+      database: lake
+      schema: my_schema
+      threads: 4</code></pre></div>
+
+  <h2>DBeaver, DataGrip and other JDBC tools</h2>
+  <p class="muted">Use the Arrow Flight SQL JDBC driver (<code>org.apache.arrow:flight-sql-jdbc-driver</code>). Put your
+  token in the <code>token</code> driver property, not in the URL.</p>
+  <div class="copy"><pre><code>jdbc:arrow-flight-sql://{{ host }}:{{ port }}/?useEncryption=true&amp;tlsRootCerts=/path/to/ca.pem</code></pre></div>
+</li>
+</ol>
+{% endblock %}

@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block head %}{% if run.status in ('queued', 'running') %}<meta http-equiv="refresh" content="5">{% endif %}{% endblock %}
+{% block title %}Run #{{ run.id }}{% endblock %}
+{% block main %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="/runs">Runs</a> <span aria-hidden="true">›</span> <span aria-current="page">#{{ run.id }}</span></nav>
+<h1>Run #{{ run.id }} · {{ run.project }}</h1>
+<p>Status: <span class="badge {{ run.status }}">{{ run.status }}</span>
+  {% if run.status in ('queued', 'running') %}<span class="muted">(this page refreshes every 5 seconds)</span>{% endif %}</p>
+<p class="muted">Requested by {{ run.requested_by or 'unknown' }}{% if run.retry_of %}, retrying <a href="/runs/{{ run.retry_of }}">#{{ run.retry_of }}</a>{% endif %}
+  · queued <time>{{ run.queued_at.strftime('%Y-%m-%d %H:%M:%S') }}</time> UTC
+  {% if run.finished_at %}· finished <time>{{ run.finished_at.strftime('%H:%M:%S') }}</time>{% endif %}
+  {% if run.worker %}· worker {{ run.worker }}{% endif %}</p>
+{% if run.status == 'failed' and 'runs.trigger' in me.perms %}
+<form method="post" action="/runs/{{ run.id }}/retry"><button>Retry</button></form>
+{% endif %}
+{% set broken = (run.results or []) | selectattr('status', 'in', ['error', 'fail']) | list %}
+{% if broken %}
+<div class="error" role="alert">
+  <p><strong class="failed">{{ broken | length }} of {{ run.results | length }} models and tests failed.</strong>{% if run.visible %} <a href="#log">Read the log</a>.{% endif %}</p>
+  {% for r in broken %}<p><code>{{ r.unique_id }}</code></p>{% if r.message %}<pre>{{ r.message }}</pre>{% endif %}{% endfor %}
+</div>
+{% elif run.status == 'failed' %}
+<p class="error" role="alert">The run failed before dbt reported any results{% if run.visible %}: <a href="#log">read the log</a>{% endif %}.</p>
+{% endif %}
+{% if timeline %}
+<h2>Timeline</h2>
+<p class="muted">{{ timeline.nodes | length }} nodes over {{ '%.1f' % timeline.seconds }} seconds, by when each started. A bar is the time dbt
+  spent running the node; gaps are dbt waiting for a free thread or for the nodes before it.</p>
+<div class="timeline" role="list">
+  {% for n in timeline.nodes %}
+  <div role="listitem" class="tl-row" data-status="{{ n.status }}" data-kind="{{ n.unique_id.split(".")[0] }}">
+    <span class="tl-name" title="{{ n.unique_id }}">{{ n.unique_id.split('.')[-1] }}</span>
+    <span class="tl-track"><span class="tl-bar" style="left: {{ '%.2f' % n.left }}%; width: {{ '%.2f' % n.width }}%"
+      title="{{ n.unique_id }}: {{ n.status }}, started at +{{ '%.1f' % n.offset }} s, {{ '%.2f' % (n.execution_time or 0) }} s{% if n.thread_id %}, {{ n.thread_id }}{% endif %}"></span></span>
+    <span class="tl-secs">{{ '%.1f' % (n.execution_time or 0) }} s</span>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+{% if lineage %}
+<h2>Lineage</h2>
+<p class="muted">What each model is built from, sources on the left. Colours are this run's results; a red edge on a box means a test
+  on it failed. Tables link to their page on Lake.</p>
+<div class="lineage">
+<svg width="{{ lineage.width + 2 }}" height="{{ lineage.height + 2 }}" viewBox="-1 -1 {{ lineage.width + 2 }} {{ lineage.height + 2 }}"
+     role="img" aria-label="Lineage of {{ lineage.boxes | length }} models, seeds, snapshots and sources">
+  {% for d in lineage.edges %}<path class="ln-edge" d="{{ d }}"/>{% endfor %}
+  {% for b in lineage.boxes %}
+  {% if b.href %}<a href="{{ b.href }}">{% endif %}
+  <g class="ln-node" data-status="{{ b.status }}" data-kind="{{ b.kind }}"{% if b.failed_tests %} data-tests="failed"{% endif %}
+     transform="translate({{ b.x }} {{ b.y }})">
+    <title>{{ b.uid }}: {{ b.status }}{% if b.failed_tests %}; failed: {{ b.failed_tests | join(', ') }}{% endif %}</title>
+    <rect width="190" height="30" rx="6"/><circle cx="14" cy="15" r="4"/>
+    <text x="26" y="19.5">{{ b.label }}</text>
+  </g>
+  {% if b.href %}</a>{% endif %}
+  {% endfor %}
+</svg>
+</div>
+{% elif lineage_error %}
+<p class="muted">The lineage couldn't be drawn from this run's manifest.json: {{ lineage_error }}</p>
+{% endif %}
+{% if run.results %}
+<h2>Models and tests</h2>
+<table>
+  <tr><th>Node</th><th>Status</th><th>Seconds</th><th>Message</th></tr>
+  {% for r in run.results %}
+  <tr><td>{{ r.unique_id }}</td><td><span class="badge {{ r.status }}">{{ r.status }}</span></td><td>{{ '%.2f' % r.execution_time if r.execution_time is not none else '' }}</td><td>{{ r.message or '' }}</td></tr>
+  {% endfor %}
+</table>
+{% endif %}
+<h2>Log and artifacts</h2>
+{% if not run.visible %}
+<p class="muted">The log and artifacts can show the project's data and SQL: they need a read grant on schema {{ run.target_schema }}.</p>
+{% else %}
+{% if run.artifacts %}
+<p>{% for a in run.artifacts %}<a href="/runs/{{ run.id }}/artifacts/{{ a }}">{{ a }}</a>{{ ' · ' if not loop.last }}{% endfor %}</p>
+{% elif run.status in ('success', 'failed') %}<p class="muted">No artifacts were stored for this run.</p>{% endif %}
+<pre id="log">{{ run.log or 'No log yet.' }}</pre>
+{% endif %}
+{% endblock %}

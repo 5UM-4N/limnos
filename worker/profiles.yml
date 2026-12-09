@@ -1,0 +1,35 @@
+# The one dbt profile every run uses (`dbt build --profile drakehouse`). Values come
+# from the worker's environment; DBT_TARGET_SCHEMA is set per run from control.projects.
+# dbt renders only the target it runs: `gateway` by default, `lake` on a DIRECT_ATTACH worker.
+drakehouse:
+  target: gateway
+  outputs:
+    # Through the gateway as the project's service account: dbt holds only this run's token.
+    gateway:
+      type: drakehouse
+      uri: "{{ env_var('GATEWAY_URI') }}"
+      token: "{{ env_var('DBT_ENV_SECRET_DRAKEHOUSE_TOKEN') }}"
+      database: lake
+      schema: "{{ env_var('DBT_TARGET_SCHEMA') }}"
+      threads: 4
+    # The lake attached directly, with the worker's own catalog and bucket credentials.
+    lake:
+      type: duckdb
+      path: ":memory:"
+      database: lake
+      schema: "{{ env_var('DBT_TARGET_SCHEMA') }}"
+      threads: 4
+      extensions: [httpfs, ducklake, postgres]
+      secrets:
+        - type: s3
+          key_id: "{{ env_var('S3_ACCESS_KEY') }}"
+          secret: "{{ env_var('S3_SECRET_KEY') }}"
+          endpoint: "{{ env_var('S3_ENDPOINT') }}"
+          url_style: path
+          use_ssl: false
+          region: us-east-1
+      attach:
+        - path: "ducklake:postgres:{{ env_var('PG_DSN') }}"
+          alias: lake
+          options:
+            data_path: "s3://{{ env_var('LAKE_BUCKET') }}/data/"

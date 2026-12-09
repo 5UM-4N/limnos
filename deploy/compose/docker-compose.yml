@@ -1,0 +1,384 @@
+# Development stack: a DuckLake catalog in PostgreSQL, S3-compatible object storage
+# (RustFS), two locked-down Quack servers, the Flight SQL gateway, the dbt worker and the
+# control plane, behind an edge proxy that serves TLS. Credentials come from .env, which
+# `make init` writes with random secrets. Only the edge publishes a port, on this machine by default.
+name: drakehouse
+
+services:
+  # Refuses to start the stack while .env holds a change-me placeholder (see check-env.sh).
+  check-env:
+    image: postgres:17.12
+    env_file: .env
+    entrypoint: ["sh", "/check-env.sh"]
+    volumes:
+      - ./check-env.sh:/check-env.sh:ro
+
+  postgres:
+    image: postgres:17.12
+    depends_on:
+      check-env:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_DB: ducklake
+      POSTGRES_USER: ${PG_USER:?run make init to create deploy/compose/.env}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?run make init to create deploy/compose/.env}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d ducklake"]
+      interval: 2s
+      retries: 30
+
+  s3:
+    image: rustfs/rustfs:1.0.7
+    depends_on:
+      check-env:
+        condition: service_completed_successfully
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:?run make init to create deploy/compose/.env}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:?run make init to create deploy/compose/.env}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ENABLE: "false"
+    volumes:
+      - s3-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/health/ready"]
+      interval: 2s
+      retries: 30
+
+  # Creates the lake bucket once, then exits.
+  s3-init:
+    image: amazon/aws-cli:2.43.3
+    depends_on:
+      s3:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        aws --endpoint-url http://s3:9000 s3api head-bucket --bucket ${LAKE_BUCKET:?run make init to create deploy/compose/.env}
+        || aws --endpoint-url http://s3:9000 s3 mb s3://${LAKE_BUCKET}
+
+  # Creates a development CA and the Quack servers' certificate once, then exits.
+  certs:
+    build: ../../quack
+    user: root
+    entrypoint: ["sh", "/make-certs.sh"]
+    environment:
+      QUACK_HOSTS: quack-0,quack-1
+      EDGE_HOST: ${EDGE_HOST:-}
+    volumes:
+      - ./make-certs.sh:/make-certs.sh:ro
+      - tls:/tls
+
+  quack:
+    build: ../../quack
+    depends_on:
+      postgres:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+      certs:
+        condition: service_completed_successfully
+    environment:
+      # Reachable over TLS as quack-0. The service isn't named that way because
+      # "quack:quack:9494" is ambiguous with Quack's URI scheme.
+      QUACK_LISTEN: quack:0.0.0.0:9494
+      QUACK_TLS_CERT: /tls/server.pem
+      QUACK_TLS_KEY: /tls/server.key
+      # smoke_test.py connects the same way the gateway does.
+      QUACK_URI: quack:quack-0:9494
+      QUACK_CA_FILE: /tls/ca.pem
+      PG_DSN: dbname=ducklake host=postgres user=${PG_USER} password=${PG_PASSWORD}
+      S3_ENDPOINT: s3:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      LAKE_BUCKET: ${LAKE_BUCKET}
+      QUACK_TOKEN: ${QUACK_TOKEN:?run make init to create deploy/compose/.env}
+      MEMORY_LIMIT: ${QUACK_MEMORY_LIMIT:-256MB}
+    volumes:
+      - tls:/tls:ro
+    networks:
+      default:
+        aliases: [quack-0]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 2s
+      retries: 60
+
+  # A second Quack server, so the gateway spreads statements over two, as it does over a pool's
+  # servers on Kubernetes.
+  quack-1:
+    extends: quack
+    environment:
+      QUACK_URI: quack:quack-1:9494
+    networks: !override
+      default:
+        aliases: [quack-1]
+
+  gateway:
+    build: ../../gateway
+    restart: on-failure
+    depends_on:
+      quack:
+        condition: service_healthy
+      quack-1:
+        condition: service_healthy
+    environment:
+      ADMIN_TOKEN: ${GATEWAY_ADMIN_TOKEN:?run make init to create deploy/compose/.env}
+      # Personal tokens, users and grants are read from the control plane's tables here, with a login
+      # of its own that the control plane creates: it can read those, write the statement log, and
+      # report to the panel's Workers page.
+      PG_DSN: dbname=ducklake host=postgres user=drakehouse_gateway password=${GATEWAY_PG_PASSWORD:?run make init to create deploy/compose/.env}
+      # Each statement goes to the Quack server with the most free slots (MAX_CONCURRENT_QUERIES each).
+      QUACK_URIS: quack:quack-0:9494,quack:quack-1:9494
+      QUACK_TOKEN: ${QUACK_TOKEN}
+      QUACK_CA_FILE: /tls/ca.pem
+    volumes:
+      - tls:/tls:ro
+
+  # Flight SQL client checks. Runs only through `docker compose run` (see `make smoke`).
+  gateway-smoke:
+    build: ../../gateway/smoke
+    profiles: [test]
+    depends_on:
+      - edge
+    environment:
+      # Through the edge over TLS, like a client outside the stack.
+      GATEWAY_URI: grpc+tls://edge:8443
+      SSL_CERT_FILE: /tls/ca.pem
+      GATEWAY_ADMIN_TOKEN: ${GATEWAY_ADMIN_TOKEN}
+    volumes:
+      - tls:/tls:ro
+
+  # dbt worker: claims queued runs from PostgreSQL and runs dbt. It attaches the lake
+  # directly and is not locked down like the Quack servers: dbt projects are trusted code.
+  worker:
+    build:
+      context: ../../worker
+      additional_contexts:
+        adapter: ../../dbt-drakehouse # dbt-drakehouse, which runs dbt through the gateway
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      s3-init:
+        condition: service_completed_successfully
+      control:
+        condition: service_healthy # the control plane creates the queue tables
+    environment:
+      PG_DSN: dbname=ducklake host=postgres user=${PG_USER} password=${PG_PASSWORD}
+      S3_ENDPOINT: s3:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      LAKE_BUCKET: ${LAKE_BUCKET}
+      # dbt runs through the gateway as each project's service account. WORKER_DIRECT_ATTACH=true in
+      # .env attaches the lake directly instead: dbt hooks and macros then have full lake access.
+      GATEWAY_URI: grpc://gateway:31337
+      DIRECT_ATTACH: ${WORKER_DIRECT_ATTACH:-false}
+    volumes:
+      - ../../examples:/examples:ro # sample projects for `make worker-smoke`
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ready"]
+      interval: 2s
+      retries: 60
+
+  # Control plane: admin panel, REST API, users and roles, and the run scheduler.
+  control:
+    build: ../../control
+    restart: on-failure
+    depends_on:
+      postgres:
+        condition: service_healthy
+      gateway:
+        condition: service_started
+    environment:
+      PG_DSN: dbname=ducklake host=postgres user=${PG_USER} password=${PG_PASSWORD}
+      GATEWAY_URI: grpc://gateway:31337
+      GATEWAY_TOKEN: ${GATEWAY_ADMIN_TOKEN}
+      # The gateway's database login, created or updated at start with only the grants it needs.
+      GATEWAY_PG_USER: drakehouse_gateway
+      GATEWAY_PG_PASSWORD: ${GATEWAY_PG_PASSWORD}
+      # Object storage, to serve run artifacts (runs/<id>/ in the lake bucket).
+      S3_ENDPOINT: s3:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      LAKE_BUCKET: ${LAKE_BUCKET}
+      # Shown on the Settings page. Compose backs up only on demand (make backup); the Helm chart
+      # sets this to its backup CronJob's schedule.
+      BACKUP_SCHEDULE: ""
+      # The first platform admin. Without a password, a one-time one is printed to the log.
+      CONTROL_ADMIN_USER: ${CONTROL_ADMIN_USER:-admin}
+      CONTROL_ADMIN_PASSWORD: ${CONTROL_ADMIN_PASSWORD:-}
+      # Encrypts connector passwords and keys in PostgreSQL. Losing it loses them; changing it means entering them again.
+      CONNECTOR_KEY: ${CONNECTOR_KEY:-}
+      # Trust the edge's X-Forwarded-Proto, so session cookies are marked Secure. Only the edge reaches it.
+      FORWARDED_ALLOW_IPS: "*"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz')"]
+      interval: 2s
+      retries: 60
+
+  # For control-smoke only: a second control plane with single sign-on against a mock OpenID Connect provider.
+  control-sso:
+    extends: control
+    profiles: [test]
+    depends_on: !override
+      control:
+        condition: service_healthy
+    environment:
+      OIDC_ISSUER: http://oidc-mock:9999
+      OIDC_CLIENT_ID: drakehouse
+      OIDC_CLIENT_SECRET: mock-secret
+      OIDC_ROLE_MAP: analysts=analyst,viewers=viewer,readers=viewer
+      OIDC_LABEL: the mock provider
+
+  oidc-mock:
+    build: ../../control/smoke
+    profiles: [test]
+    command: ["python", "/oidc_mock.py"]
+
+  # Phase 3 and 4 exit tests over HTTP and Flight SQL. Runs only through `docker compose run` (see `make control-smoke`).
+  control-smoke:
+    build: ../../control/smoke
+    profiles: [test]
+    depends_on:
+      - edge
+      - control-sso
+      - oidc-mock
+    environment:
+      CONTROL_URL: https://edge:8443
+      GATEWAY_URI: grpc+tls://edge:8443
+      SSL_CERT_FILE: /tls/ca.pem # Python's ssl and the Go ADBC driver
+      GRPC_DEFAULT_SSL_ROOTS_FILE_PATH: /tls/ca.pem # pyarrow.flight's gRPC
+      CONTROL_ADMIN_USER: ${CONTROL_ADMIN_USER:-admin}
+      CONTROL_ADMIN_PASSWORD: ${CONTROL_ADMIN_PASSWORD:-}
+      SSO_URL: http://control-sso:8080
+      OIDC_MOCK: http://oidc-mock:9999
+      GATEWAY_PG_DSN: dbname=ducklake host=postgres user=drakehouse_gateway password=${GATEWAY_PG_PASSWORD}
+    volumes:
+      - ../../examples:/examples:ro
+      - tls:/tls:ro
+
+  # dbt through the gateway with dbt-drakehouse, from a network of its own that reaches only the edge,
+  # like a laptop or a CI runner (`make dbt-gateway-smoke`).
+  dbt-gateway-smoke:
+    build:
+      context: ../../dbt-drakehouse
+      dockerfile: smoke/Dockerfile
+    profiles: [test]
+    depends_on:
+      - edge
+    networks: [outside]
+    environment:
+      SSL_CERT_FILE: /tls/ca.pem # the admin panel's certificate, through the edge
+      CONTROL_ADMIN_USER: ${CONTROL_ADMIN_USER:-admin}
+      CONTROL_ADMIN_PASSWORD: ${CONTROL_ADMIN_PASSWORD:-}
+    volumes:
+      - ../../examples:/examples:ro
+      - tls:/tls:ro # for ca.pem
+
+  # The same gateway with only the first Quack server: dbt-distributed-test's single-server baseline.
+  gateway-single:
+    extends: gateway
+    profiles: [test]
+    environment:
+      QUACK_URIS: quack:quack-0:9494
+
+  # Distributed dbt (`make dbt-distributed-test`): a 20-model project spread over both Quack servers by
+  # one gateway, against the same run on gateway-single. From the stack's network, to read both
+  # gateways' metrics.
+  dbt-distributed-test:
+    build:
+      context: ../../dbt-drakehouse
+      dockerfile: smoke/Dockerfile
+    profiles: [test]
+    command: ["python", "/distributed_test.py"]
+    depends_on:
+      - edge
+      - gateway-single
+    environment:
+      SSL_CERT_FILE: /tls/ca.pem # the admin panel's certificate, through the edge
+      CONTROL_ADMIN_USER: ${CONTROL_ADMIN_USER:-admin}
+      CONTROL_ADMIN_PASSWORD: ${CONTROL_ADMIN_PASSWORD:-}
+    volumes:
+      - tls:/tls:ro
+
+  # Edge proxy: TLS for clients, Flight SQL to the gateway and HTTPS to the admin panel, on one
+  # port. By default it uses the stack's development CA (clients trust ca.pem, see `make ca`).
+  # For a real hostname set EDGE_HOST, EDGE_TLS (an email for Let's Encrypt), EDGE_BIND and EDGE_PORT.
+  edge:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+      gateway:
+        condition: service_started
+      control:
+        condition: service_started
+    environment:
+      EDGE_HOST: ${EDGE_HOST:-}
+      EDGE_TLS: ${EDGE_TLS:-/tls/edge.pem /tls/edge.key}
+      GATEWAY_HOST: gateway
+      GATEWAY_PORT: "31337"
+      CONTROL_UPSTREAM: control:8080
+    volumes:
+      - ../helm/drakehouse/files/Caddyfile:/etc/caddy/Caddyfile:ro
+      - tls:/tls:ro
+      - edge-data:/data # Let's Encrypt certificates, when EDGE_HOST is set
+    ports:
+      - "${EDGE_BIND:-127.0.0.1}:${EDGE_PORT:-8443}:8443"
+    networks: [default, outside]
+
+  # Catalog backup, on demand (`make backup`): pg_dump of the catalog database, DuckLake's
+  # metadata and the control schema, then uploaded to the lake bucket under backups/catalog/.
+  backup-dump:
+    image: postgres:17.12
+    profiles: [backup]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGDATABASE: ducklake
+      PGUSER: ${PG_USER}
+      PGPASSWORD: ${PG_PASSWORD}
+    entrypoint: [sh, -c, "pg_dump -Fc -f /backup/catalog.dump && echo catalog dumped"]
+    volumes:
+      - backup:/backup
+
+  backup:
+    image: amazon/aws-cli:2.43.3
+    profiles: [backup]
+    depends_on:
+      backup-dump:
+        condition: service_completed_successfully
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://s3:9000
+      LAKE_BUCKET: ${LAKE_BUCKET}
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        aws s3 mv /backup/catalog.dump "s3://$$LAKE_BUCKET/backups/catalog/ducklake-$$(date -u +%Y%m%dT%H%M%SZ).dump"
+    volumes:
+      - backup:/backup
+
+networks:
+  outside: {} # clients outside the stack: only the edge joins it
+
+volumes:
+  pg-data:
+  s3-data:
+  tls:
+  edge-data:
+  backup:

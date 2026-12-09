@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block main %}
+<h1>Settings</h1>
+<p class="muted">Read-only: these come from the services' images and environment. Change them in the deployment.</p>
+{% for e in errors %}<p class="error" role="alert">{{ e }}</p>{% endfor %}
+<h2>Versions</h2>
+<table>
+  <tr><th>Service</th><th>DuckDB</th><th>dbt-core</th><th>dbt-duckdb</th><th>Started (UTC)</th></tr>
+  {% if quack.version %}<tr><td>Quack server</td><td>{{ quack.version[0].v }}</td><td></td><td></td><td></td></tr>{% endif %}
+  {% for w in workers %}
+  <tr><td>dbt worker <span class="muted">{{ w.worker }}</span></td><td>{{ w.versions['duckdb'] }}</td>
+      <td>{{ w.versions['dbt-core'] }}</td><td>{{ w.versions['dbt-duckdb'] }}</td><td><time>{{ w.started_at.strftime('%Y-%m-%d %H:%M') }}</time></td></tr>
+  {% else %}
+  <tr><td colspan="5" class="muted">No worker has started. Projects can be added and runs queued, but nothing runs them until one does.</td></tr>
+  {% endfor %}
+</table>
+<h2>Quack server extensions</h2>
+<p class="muted">Only extensions installed in the image can load: installing and auto-loading are off, and the configuration is locked.</p>
+<table>
+  <tr><th>Extension</th><th>Version</th><th>Loaded</th></tr>
+  {% for x in quack.extensions or [] %}<tr><td>{{ x.name }}</td><td>{{ x.version }}</td><td>{{ 'yes' if x.loaded else 'no' }}</td></tr>{% endfor %}
+</table>
+<table>
+  <tr><th>Setting</th><th>Value</th></tr>
+  {% for x in quack.settings or [] %}<tr><td><code>{{ x.name }}</code></td><td><code>{{ x.value }}</code></td></tr>{% endfor %}
+</table>
+<h2>Object storage</h2>
+<table>
+  {% for k, v in storage.items() %}<tr><th>{{ k }}</th><td><code>{{ v }}</code></td></tr>{% endfor %}
+</table>
+<h2>Catalog backups</h2>
+<table>
+  <tr><th>Schedule (UTC)</th><td>{% if backup.schedule %}<code>{{ backup.schedule }}</code>{% else %}on demand only (<code>make backup</code>){% endif %}</td></tr>
+  <tr><th>Last backup</th><td>{% if backup.last %}{{ backup.last.name }}, {{ '%.1f' % (backup.last.bytes / 1048576) }} MiB,
+      <time>{{ backup.last.at.strftime('%Y-%m-%d %H:%M') }}</time> UTC{% else %}<span class="muted">none in the bucket</span>{% endif %}</td></tr>
+</table>
+<h2>Single sign-on</h2>
+{% if sso %}
+<p class="muted">OpenID Connect, set by the <code>OIDC_*</code> variables. Each sign-in sets the account's roles from its groups; local sign-in still works.</p>
+<table>
+  <tr><th>Issuer</th><td><code>{{ sso['Issuer'] }}</code></td></tr>
+  <tr><th>Client ID</th><td><code>{{ sso['Client ID'] }}</code></td></tr>
+  <tr><th>Groups claim</th><td><code>{{ sso['Groups claim'] }}</code></td></tr>
+  <tr><th>Roles by group</th><td>{% for g, roles in sso['Roles by group'].items() %}<code>{{ g }}</code> &rarr; {{ roles | join(', ') }}<br>{% else %}<span class="muted">none: nobody can sign in this way</span>{% endfor %}</td></tr>
+</table>
+{% else %}
+<p class="muted">Off. Set <code>OIDC_ISSUER</code>, <code>OIDC_CLIENT_ID</code>, <code>OIDC_CLIENT_SECRET</code> and <code>OIDC_ROLE_MAP</code> to turn it on.</p>
+{% endif %}
+{% endblock %}

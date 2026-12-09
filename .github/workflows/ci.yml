@@ -1,0 +1,74 @@
+# Tests every pull request and every push to main: Python lint and the Helm chart, the gateway's Go tests and vet, then the Compose
+# stack from a clean checkout (`make up` writes .env) with its three smoke suites.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: gateway
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4" # the same as gateway/Dockerfile
+          cache-dependency-path: gateway/go.sum
+
+      - run: go vet -tags duckdb_arrow ./...
+      - run: go test -tags duckdb_arrow ./...
+
+  # ruff runs from pipx and helm is on the runner image, so this job adds no third-party actions.
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: pipx run ruff==0.15.12 check .
+      - run: helm lint deploy/helm/drakehouse -f deploy/helm/drakehouse/values-trial.yaml
+      - name: Render the chart with production and trial values
+        run: |
+          helm template t deploy/helm/drakehouse \
+            --set postgresql.host=pg.example,s3.endpoint=https://s3.example \
+            --set secrets.pgPassword=x,secrets.s3AccessKey=x,secrets.s3SecretKey=x > /dev/null
+          helm template t deploy/helm/drakehouse -f deploy/helm/drakehouse/values-trial.yaml > /dev/null
+
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: make up
+      - run: make smoke
+      - run: make worker-smoke
+      - run: make control-smoke
+
+      - name: Stack logs
+        if: failure()
+        run: docker compose --project-directory deploy/compose -f deploy/compose/docker-compose.yml logs --no-color
+
+      - name: Stop the stack
+        if: always()
+        run: make down

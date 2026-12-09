@@ -1,0 +1,94 @@
+# Admin panel design system
+
+The admin panel uses the Limnos colours, a lake from its depth to its surface, in a layout like Tableau's: a
+sidebar of pages on the left, a top bar with the signed-in user, and content shown as panels. It is dark or light
+to follow the operating system's setting (`prefers-color-scheme`), or as chosen in the top bar (kept in the browser's
+`localStorage` and set on `<html data-theme>` before the page paints). The logo and its rules are in
+[`docs/brand/`](brand/README.md). Everything is plain
+HTML from the Jinja templates in `control/templates/`, with no front-end build and no static files.
+
+- `design.css`: the tokens and every component. `base.html` includes it in its `<style>` element.
+- `base.html`: the layout, the favicon (the small logo, inlined), and the `brand()` macro that draws the logo
+  inline: the disk and wordmark take the text colour, so it suits both themes.
+- `base.html`'s layout: Signed in, the body is `app` (sidebar, top bar, content); signed out it is
+  `auth` (one centred card, for sign-in, invites and errors).
+- `tables.html`: filterable tables, using [DataTables](https://datatables.net) 3.1.6 (MIT), vendored in
+  `vendor/`.
+
+## Tokens
+
+All colours, sizes and spacing are CSS custom properties on `:root`, named `--dh-*`. Use them rather than
+literal values.
+
+| Token | Dark | Light | Use |
+| --- | --- | --- | --- |
+| `--dh-bg` | `#071c23` | `#f3f7f6` | page canvas |
+| `--dh-sidebar` | `#0b2a33` | `#eaf4f3` | sidebar and top bar (the logo's abyss and pale) |
+| `--dh-surface` | `#0d2f3a` | `#ffffff` | panels: tables, forms, code |
+| `--dh-raised` | `#133c49` | `#e1eceb` | table headers, the current page in the sidebar, badges |
+| `--dh-hover` | `#10353f` | `#f0f6f5` | hovered table rows |
+| `--dh-line`, `--dh-edge` | `#1c4654`, `#4f8592` | `#d2e1e0`, `#6f9296` | dividers; borders of controls (3:1) |
+| `--dh-fg`, `--dh-muted` | `#eaf4f3`, `#9dbbbf` | `#0b2a33`, `#46646b` | text; secondary text |
+| `--dh-accent`, `--dh-on-accent` | `#8fd0d8`, `#0b2a33` | `#1f6f7a`, `#ffffff` | glacial or teal: links, focus, the current page, the main action; text on it |
+| `--dh-signal` | `#e0a84f` | `#8f5c0e` | sediment amber: queued, running, warnings, secrets shown once |
+| `--dh-bad`, `--dh-good` | `#ff7b70`, `#7fdca5` | `#b8382c`, `#1c7442` | failures; successes |
+| `--dh-s1` … `--dh-s8` | .25rem to 2rem | | spacing |
+| `--dh-control` | 44px | | minimum height of every button, input and select |
+
+The accent is for one thing per view: the action you're most likely to take, or where you are. Amber is the
+logo's float: it marks what is in progress or needs attention once, never a fill or decoration. Don't add
+other accent colours. Text on every surface meets WCAG AA (4.5:1) in both themes.
+
+## Components
+
+- **Buttons** are quiet outlines. The main action of a form is filled with the accent: a button directly in a `<form>` or
+  in a `<fieldset>`, or one with class `primary` (Run now). A button whose action can't be undone gets
+  `data-confirm="Question?"`: it asks before the form is sent and turns red on hover.
+- **Forms** that add something are a `<fieldset>` with a `<legend>`. Every control has a `<label>` (or an
+  `aria-label` when a visible one would repeat the column header).
+- **Status** of a run, a dbt node or a statement is a badge: `<span class="badge success|failed|error|pass|fail|queued|running|warn">`.
+- **Alerts**: an error is `<p class="error" role="alert">`; a group of failures is `<div class="error" role="alert">`.
+- **Secrets** shown once (tokens, webhook secrets, invite links) are `<pre class="secret">`: an amber border,
+  and one click selects all of it.
+- **Dates** are wrapped in `<time>`, which keeps them on one line. A full UTC date and time (`2026-12-09 09:00`) within a
+  week shows as "3 minutes ago" or "in 2 days", with the exact time on hover; tables sort and filter by the exact one.
+- **Copy**: wrap a `<pre>` in `<div class="copy">` and it gets a Copy button. Secrets shown once use it.
+- **Breadcrumbs**: a detail page starts with `<nav class="crumbs" aria-label="Breadcrumb">` back to its list.
+- **Run timeline** (`run.html`): one row per dbt node in start order, its bar placed by when dbt started and finished
+  executing it. Bars take the status colours; tests are dimmed so the models stand out.
+- **Lineage** (`run.html`): the run's models, seeds, snapshots and sources from its `manifest.json`, laid out by the
+  server as inline SVG, sources on the left. A dot gives the node's result, a red outline a failed node or test.
+- **Go to** (⌘K or Ctrl+K, or the button in the top bar) jumps to a page, a lake table, or a run by its number. Pages come
+  from the sidebar, so a new page is found once it has a link there; tables come from `/lake` as JSON, fetched when it first opens.
+- **Tiles** (`<ul class="tiles">`) are a row of headline figures, on Overview (its health strip) and Workers. A tile
+  that needs attention gets `data-alert` (amber) or `data-alert="bad"` (red); a tile may link to the page with details.
+- **Warnings**: something degraded but working, such as a Quack server out of rotation, is `<p class="warning" role="status">`,
+  amber, next to the red `error` for what failed.
+- **Empty states**: when a list is empty, show a sentence in place of the table, saying what would fill it
+  and where to start (`<p class="muted">No runs yet. Start one with Run now on the dbt projects page.</p>`).
+
+## Tables
+
+Every table is a panel. A list people need to search gets `data-table` and must have `<thead>` and
+`<tbody>`, with no `colspan` rows; the page ends with `{% block scripts %}{% include "tables.html" %}{% endblock %}`.
+It then gets a filter box, sortable headers (also by keyboard: Tab to a header, Enter), a row count, and
+pages of 50 rows when it is longer. The filter box and drop-downs are kept in the URL (`?q=…&status=failed`), so a
+filtered view can be bookmarked or shared. In the header row:
+
+- `<th data-dh-filter>` adds a drop-down of that column's values. Use it on columns with few distinct
+  values: project, status, user, action.
+- `<th data-orderable="false">` stops sorting on a column of buttons.
+
+Without JavaScript the table shows as it is. Tables full of forms (Users, Roles) aren't filterable.
+
+DataTables is inlined into each page that uses it, about 120 KB, because the control plane serves no
+static files. Once it has a static route, serve `vendor/datatables-3.1.6.min.js` from there instead.
+The vendored file is the package's `js/dataTables.min.js`, wrapped in `{% raw %}` so Jinja leaves it alone;
+to upgrade, replace it the same way and update the version in its name and in `tables.html`.
+
+## Accessibility and phones
+
+- Keyboard: a Skip to content link comes first; focus is an accent-coloured outline on everything.
+- Text meets WCAG AA contrast on every surface in both themes; muted text is 8.6:1 (dark) and 5.9:1 (light) on the canvas.
+- Below 48rem the sidebar becomes one scrolling row of pages above the content, and tables scroll sideways
+  inside their panel instead of widening the page.

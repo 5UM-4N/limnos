@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}Refused{% endblock %}
+{% block main %}
+<h1>That didn't work</h1>
+<p class="error" role="alert">{{ error }}</p>
+<p><a href="javascript:history.back()">Go back</a> to change what you sent, or go to the <a href="/">overview</a>.</p>
+{% endblock %}

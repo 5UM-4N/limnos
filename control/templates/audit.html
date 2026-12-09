@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Audit log{% endblock %}
+{% block main %}
+<h1>Audit log</h1>
+{% if entries %}
+<table data-table>
+  <thead><tr><th>When (UTC)</th><th data-dh-filter>Who</th><th data-dh-filter>What</th><th>Target</th><th>Details</th></tr></thead>
+  <tbody>
+  {% for e in entries %}
+  <tr><td><time>{{ e.at.strftime('%Y-%m-%d %H:%M:%S') }}</time></td><td>{{ e.actor }}</td><td>{{ e.action }}</td><td>{{ e.target or '' }}</td>
+      <td>{% for k, v in (e.detail or {}).items() %}{{ k }}: {{ v }}<br>{% endfor %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">Nothing recorded yet. Sign-ins and every change to users, roles, tokens and projects appear here.</p>
+{% endif %}
+{% endblock %}
+{% block scripts %}{% include "tables.html" %}{% endblock %}

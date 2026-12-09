@@ -1,0 +1,389 @@
+// The gateway's query slots, spread over every Quack server it attaches. A slot is an embedded
+// DuckDB instance with its own ATTACH, and so its own Quack connection, running one query at a
+// time: connections of one instance share that connection, and a new query there interrupts the
+// running one ("superseded by a new query"). DuckDB fails extra queries with "Out of Memory"
+// instead of queueing them, so each server gets a fixed number of slots and further queries wait
+// their turn, in order, for up to wait.
+//
+// Each query goes to the server with the fewest pinned dbt models (see pin.go), then the most free
+// slots, so load spreads and a busy server gets new work last. Only servers that answer, run the
+// gateway's DuckDB version and have the lake attached are in rotation. A server the gateway can't reach leaves rotation until check finds it back;
+// queries go to the others, and fail UNAVAILABLE only while none answers.
+package main
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type quackServer struct {
+	uri   string
+	open  func() (*sql.DB, error)
+	slots int
+	// Guarded by pool.mu.
+	free    []*slot
+	down    bool
+	pins    int            // dbt models pinned to it now
+	models  int64          // dbt models pinned to it since the gateway started
+	figures map[string]any // its version, limits and memory in use, or why it can't be reached; from check
+}
+
+// A slot's db is nil once its Quack connection is lost (or before it was ever made): the next
+// query to take it opens a new instance.
+type slot struct {
+	srv *quackServer
+	db  *sql.DB
+}
+
+type waiter struct {
+	ch  chan *slot
+	pin bool // for a pinned model's BEGIN (see pin.go)
+}
+
+type pool struct {
+	mu      sync.Mutex
+	servers []*quackServer
+	waiters []waiter // queries waiting for a slot, oldest first; nil is sent when no server is up
+	next    int      // where the search for a free slot starts, so ties take turns
+	checked bool     // a check has finished with a server
+	wait    time.Duration
+}
+
+// localVersion is the gateway's own DuckDB version, which its Quack servers must run too; "" skips
+// the check (tests).
+var localVersion string
+
+var errNoServer = status.Error(codes.Unavailable, "none of the gateway's Quack servers is in rotation (unreachable, "+
+	"another DuckDB version, or no lake attached): try again shortly")
+
+// unreachable is connect's error: UNAVAILABLE for the client, with why for the log and the panel only.
+type unreachable struct{ why error }
+
+func (u unreachable) Error() string {
+	return "the gateway can't reach its Quack server: try again shortly"
+}
+
+func (u unreachable) GRPCStatus() *status.Status { return status.New(codes.Unavailable, u.Error()) }
+
+// detail is why err happened, for the log: an unreachable server's own error, else err.
+func detail(err error) error {
+	if u, ok := err.(unreachable); ok {
+		return u.why
+	}
+	return err
+}
+
+// newPool makes slots slots on each server, opening their instances now. A server that isn't up
+// yet stays in rotation: the first query to take one of its slots tries again.
+func newPool(servers []*quackServer, wait time.Duration) *pool {
+	p := &pool{servers: servers, wait: wait}
+	for _, srv := range servers {
+		for range srv.slots {
+			db, err := srv.open()
+			if err != nil {
+				log.Printf("Quack server %s not reachable yet: %v", srv.uri, err)
+			}
+			srv.free = append(srv.free, &slot{srv: srv, db: db})
+		}
+	}
+	return p
+}
+
+// pinCap is how many models a server may have pinned: one slot fewer than it has, so a dbt run
+// can't hold every slot while other clients' statements wait.
+func pinCap(srv *quackServer) int { return max(1, srv.slots-1) }
+
+// take pops a free slot of the up server with the fewest pinned models, then the most free slots,
+// or returns nil. A slot for a pin counts as pinned at once, and only below pinCap. Caller holds mu.
+func (p *pool) take(pin bool) *slot {
+	var best *quackServer
+	for i := range p.servers {
+		srv := p.servers[(p.next+i)%len(p.servers)]
+		if pin && srv.pins >= pinCap(srv) {
+			continue
+		}
+		if !srv.down && len(srv.free) > 0 && (best == nil || srv.pins < best.pins ||
+			srv.pins == best.pins && len(srv.free) > len(best.free)) {
+			best = srv
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	p.next = (p.next + 1) % len(p.servers)
+	s := best.free[len(best.free)-1]
+	best.free = best.free[:len(best.free)-1]
+	if pin {
+		best.pins++
+		best.models++
+	}
+	return s
+}
+
+// handOut gives free slots to waiting queries, oldest first, passing over a pin that no server
+// may take now. Caller holds mu.
+func (p *pool) handOut() {
+	for i := 0; i < len(p.waiters); {
+		s := p.take(p.waiters[i].pin)
+		if s == nil {
+			i++
+			continue
+		}
+		p.waiters[i].ch <- s
+		p.waiters = append(p.waiters[:i], p.waiters[i+1:]...)
+	}
+}
+
+func (p *pool) anyUp() bool {
+	for _, srv := range p.servers {
+		if !srv.down {
+			return true
+		}
+	}
+	return false
+}
+
+// acquire takes a slot, or fails with RESOURCE_EXHAUSTED after waiting too long, UNAVAILABLE if
+// no server is up, or the context's error if the client gives up first. Hand it back with release.
+func (p *pool) acquire(ctx context.Context) (*slot, error) { return p.acquireFor(ctx, false) }
+
+// acquireFor is acquire, for a pinned model's BEGIN if pin; hand that slot back with unpin.
+func (p *pool) acquireFor(ctx context.Context, pin bool) (*slot, error) {
+	p.mu.Lock()
+	if s := p.take(pin); s != nil {
+		p.mu.Unlock()
+		stats.waited(0)
+		return s, nil
+	}
+	if !p.anyUp() {
+		p.mu.Unlock()
+		return nil, errNoServer
+	}
+	w := make(chan *slot, 1)
+	p.waiters = append(p.waiters, waiter{w, pin})
+	p.mu.Unlock()
+
+	start := time.Now()
+	stats.queued(1)
+	defer func() { stats.queued(-1); stats.waited(time.Since(start)) }()
+	t := time.NewTimer(p.wait)
+	defer t.Stop()
+	var err error
+	select {
+	case s := <-w:
+		if s == nil {
+			return nil, errNoServer
+		}
+		return s, nil
+	case <-t.C:
+		err = status.Errorf(codes.ResourceExhausted, "gateway busy: waited %s for one of %d query slots", p.wait, p.capacity())
+	case <-ctx.Done():
+		err = status.FromContextError(ctx.Err()).Err()
+	}
+	p.mu.Lock()
+	for i, x := range p.waiters {
+		if x.ch == w {
+			p.waiters = append(p.waiters[:i], p.waiters[i+1:]...)
+			w = nil
+			break
+		}
+	}
+	p.mu.Unlock()
+	if w != nil { // a slot was handed over just as it gave up
+		if s := <-w; s != nil && pin {
+			p.unpin(s)
+		} else if s != nil {
+			p.release(s)
+		}
+	}
+	return nil, err
+}
+
+// release hands a slot back, to the oldest waiting query if there is one.
+func (p *pool) release(s *slot) {
+	p.mu.Lock()
+	s.srv.free = append(s.srv.free, s)
+	p.handOut()
+	p.mu.Unlock()
+}
+
+// unpin hands back a pinned model's slot.
+func (p *pool) unpin(s *slot) {
+	p.mu.Lock()
+	s.srv.pins--
+	s.srv.free = append(s.srv.free, s)
+	p.handOut()
+	p.mu.Unlock()
+}
+
+// setDown takes srv out of rotation, or puts it back. With no server left up, waiting queries fail.
+func (p *pool) setDown(srv *quackServer, down bool, why error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if down && !srv.down {
+		log.Printf("Quack server %s out of rotation: %v", srv.uri, detail(why))
+	} else if !down && srv.down {
+		log.Printf("Quack server %s back in rotation", srv.uri)
+	}
+	srv.down = down
+	if !down {
+		p.handOut()
+	} else if !p.anyUp() {
+		for _, w := range p.waiters {
+			w.ch <- nil
+		}
+		p.waiters = nil
+	}
+}
+
+// capacity returns the slots on servers in rotation.
+func (p *pool) capacity() int {
+	total, _ := p.counts()
+	return total
+}
+
+// counts returns the slots on servers in rotation, and how many of them are free.
+func (p *pool) counts() (total, free int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, srv := range p.servers {
+		if !srv.down {
+			total, free = total+srv.slots, free+len(srv.free)
+		}
+	}
+	return total, free
+}
+
+// connect returns a connection of s's instance CONNECT-ed to its Quack server, with first run on
+// it. CONNECT itself succeeds even if the server has restarted since the instance attached it;
+// first, the session's first statement there, is what fails ("Invalid connection id"). Then it
+// opens a new instance in place of s.db and tries once more. Errors are unreachable: UNAVAILABLE,
+// with their details for the log only.
+func (s *slot) connect(ctx context.Context, first string) (*sql.Conn, error) {
+	for try := 0; ; try++ {
+		var err error
+		if s.db == nil {
+			s.db, err = s.srv.open()
+		}
+		if err == nil {
+			var conn *sql.Conn
+			if conn, err = s.db.Conn(ctx); err == nil {
+				if _, err = conn.ExecContext(ctx, "CONNECT lakeserver"); err == nil {
+					if _, err = conn.ExecContext(ctx, first); err == nil {
+						return conn, nil
+					}
+				}
+				conn.Close()
+			}
+			if ctx.Err() != nil {
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
+			s.db.Close()
+			s.db = nil
+		}
+		if try == 1 {
+			return nil, unreachable{err}
+		}
+	}
+}
+
+// disconnect ends conn's session on the Quack server; a connection that can't is dropped, since it
+// would keep forwarding to the server.
+func disconnect(conn *sql.Conn) {
+	if _, err := conn.ExecContext(context.Background(), "DISCONNECT"); err != nil {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
+	conn.Close()
+}
+
+// check asks each Quack server for its version, limits and memory in use, through a free slot of
+// its own: a server out of rotation goes back once it answers, and one that doesn't answer leaves.
+// A server whose slots are all busy is running queries, so it keeps its state and last figures.
+func (p *pool) check(ctx context.Context) {
+	for _, srv := range p.servers {
+		p.mu.Lock()
+		var s *slot
+		if n := len(srv.free); n > 0 {
+			s, srv.free = srv.free[n-1], srv.free[:n-1]
+		}
+		p.mu.Unlock()
+		if s == nil {
+			continue
+		}
+		fig, err := s.probe(ctx)
+		if ctx.Err() != nil { // the check itself was given up on: that says nothing about the server
+			p.release(s)
+			return
+		}
+		p.mu.Lock()
+		srv.figures = fig
+		p.checked = true
+		p.mu.Unlock()
+		p.setDown(srv, err != nil, err)
+		p.release(s)
+	}
+}
+
+func (s *slot) probe(ctx context.Context) (map[string]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	conn, err := s.connect(ctx, "SELECT 1")
+	if err != nil {
+		return map[string]any{"error": strings.SplitN(detail(err).Error(), "\n", 2)[0]}, err
+	}
+	defer disconnect(conn)
+	var version, limit string
+	var threads, memory, spill int64
+	var lake bool
+	err = conn.QueryRowContext(ctx, "SELECT version(), current_setting('memory_limit'), current_setting('threads')::BIGINT, "+
+		"(SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory()), "+
+		"(SELECT coalesce(sum(temporary_storage_bytes), 0)::BIGINT FROM duckdb_memory()), "+
+		"EXISTS (SELECT 1 FROM duckdb_databases() WHERE database_name = 'lake')").
+		Scan(&version, &limit, &threads, &memory, &spill, &lake)
+	if err != nil {
+		return map[string]any{"error": err.Error()}, err
+	}
+	fig := map[string]any{"version": version, "memory_limit": limit, "threads": threads, "memory_bytes": memory, "spill_bytes": spill}
+	// A model must see what the models before it wrote, wherever they ran: only the lake is shared.
+	switch {
+	case !lake:
+		err = errors.New("it has no lake attached")
+	case localVersion != "" && version != localVersion:
+		err = fmt.Errorf("it runs DuckDB %s, the gateway %s", version, localVersion)
+	}
+	if err != nil {
+		fig["error"] = err.Error()
+	}
+	return fig, err
+}
+
+// ready reports whether any Quack server answered the last check (which runs every liveEvery). It
+// doesn't check them itself: on a busy server a check outlasts a readiness probe's timeout, and a
+// gateway taken out of the edge's rotation loses its dbt sessions' pins.
+func (p *pool) ready() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.checked && p.anyUp()
+}
+
+// status returns each server as the admin panel shows it.
+func (p *pool) status() []map[string]any {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	list := make([]map[string]any, 0, len(p.servers))
+	for _, srv := range p.servers {
+		list = append(list, map[string]any{"uri": srv.uri, "up": !srv.down, "slots": srv.slots,
+			"running": srv.slots - len(srv.free), "figures": srv.figures, "pinned": srv.pins, "models": srv.models})
+	}
+	return list
+}

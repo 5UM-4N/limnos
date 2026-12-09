@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% block title %}Queries{% endblock %}
+{% block head %}<style>
+  .workbench { display: grid; grid-template-columns: 16rem minmax(0, 1fr); gap: var(--dh-s6); align-items: start; }
+  .browser { background: var(--dh-surface); border: 1px solid var(--dh-line); border-radius: var(--dh-radius); padding: var(--dh-s3);
+    max-height: 30rem; overflow-y: auto; font-size: 13px; }
+  .browser h2 { font-size: var(--dh-small); color: var(--dh-muted); margin: var(--dh-s2) 0 var(--dh-s1); font-weight: 600; }
+  .browser h2:first-child { margin-top: 0; }
+  .browser input[type=search] { width: 100%; min-height: 36px; margin-bottom: var(--dh-s2); }
+  .browser ul { list-style: none; margin: 0; padding: 0; }
+  .browser summary { cursor: pointer; padding: .2rem 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .browser details ul { padding: 0 0 var(--dh-s1) 1rem; }
+  .browser .ins { all: unset; cursor: pointer; font: 12px var(--dh-mono); color: var(--dh-fg); }
+  .browser .ins:hover, .browser .ins:focus-visible { color: var(--dh-accent); text-decoration: underline; }
+  .browser .type { color: var(--dh-muted); font: 11px var(--dh-mono); margin-left: .4em; }
+  .browser .saved li { display: flex; justify-content: space-between; align-items: center; gap: var(--dh-s2); }
+  .browser .saved button { min-height: 28px; min-width: 28px; padding: 0; border-color: transparent; color: var(--dh-muted); }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--dh-s3); margin-top: var(--dh-s2); }
+  .actions input { width: 12rem; }
+  .actions .spacer { flex: 1; }
+  @media (max-width: 48rem) { .workbench { grid-template-columns: 1fr; } .browser { max-height: 16rem; } }
+</style>{% endblock %}
+{% block main %}
+<h1>Queries</h1>
+<p class="muted">Statements run through the gateway as you, {{ me.username }}, with your roles' grants, as from any
+SQL client. At most {{ max_rows }} rows are shown; Download CSV gets them all.</p>
+<div class="workbench">
+<aside class="browser" aria-label="Tables and saved queries">
+  <h2>Saved</h2>
+  {% if saved %}
+  <ul class="saved">{% for s in saved %}
+    <li><a href="/queries?saved={{ s.id }}" title="{{ s.sql | truncate(200) }}">{{ s.name }}</a>
+      <form class="inline" method="post" action="/queries/saved/{{ s.id }}/delete"><button data-confirm="Delete the saved query “{{ s.name }}”?" aria-label="Delete {{ s.name }}" title="Delete">×</button></form></li>
+  {% endfor %}</ul>
+  {% else %}<p class="muted">None yet: write a statement, name it and Save.</p>{% endif %}
+  <h2>Tables you can read</h2>
+  {% if tables_error %}<p class="muted">Couldn't list them: {{ tables_error }}</p>
+  {% elif tables %}
+  <input type="search" id="table-filter" placeholder="Filter tables" aria-label="Filter tables">
+  <ul id="tables">{% for t in tables %}
+    <li><details><summary><button type="button" class="ins" data-insert="{{ t.name }}" title="Insert {{ t.name }}">{{ t.name.split('.', 1)[1] }}</button></summary>
+      <ul>{% for c, ty in t.columns %}<li><button type="button" class="ins" data-insert="{{ c }}">{{ c }}</button><span class="type">{{ ty | lower }}</span></li>{% endfor %}</ul>
+    </details></li>
+  {% endfor %}</ul>
+  {% else %}<p class="muted">None: your roles grant no reads yet.</p>{% endif %}
+</aside>
+<form method="post" action="/queries">
+  <label for="sql">SQL</label>
+  <textarea id="sql" name="sql" rows="12" required spellcheck="false" autofocus>{{ sql }}</textarea>
+  <div class="actions">
+    <button class="primary">Run</button>
+    <button formaction="/queries/csv">Download CSV</button>
+    <span class="spacer"></span>
+    <input type="text" name="name" maxlength="100" placeholder="Name" aria-label="Name to save it as">
+    <button formaction="/queries/saved">Save</button>
+  </div>
+  <p class="muted">Ctrl+Enter (⌘+Enter on a Mac) runs it. Click a table or column on the left to put its name in at the cursor.</p>
+</form>
+</div>
+<script>
+  const sqlBox = document.getElementById('sql');
+  sqlBox.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) e.target.form.requestSubmit(); });
+  // A table or column name from the side panel goes in at the cursor.
+  document.querySelector('.browser').addEventListener('click', e => {
+    const b = e.target.closest('[data-insert]'); if (!b) return;
+    e.preventDefault();  // in a summary, insert rather than open
+    sqlBox.focus(); sqlBox.setRangeText(b.dataset.insert, sqlBox.selectionStart, sqlBox.selectionEnd, 'end');
+  });
+  document.getElementById('table-filter')?.addEventListener('input', e => {
+    const q = e.target.value.toLowerCase();
+    for (const li of document.querySelectorAll('#tables > li')) li.hidden = !li.textContent.toLowerCase().includes(q);
+  });
+</script>
+{% if notice %}<p class="success" role="status">{{ notice }}</p>{% endif %}
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+{% if result %}
+{% if result.truncated %}<p class="muted">Only the first {{ max_rows }} rows are shown.</p>{% endif %}
+<table data-table>
+  <thead><tr>{% for c in result.columns %}<th>{{ c }}</th>{% endfor %}</tr></thead>
+  <tbody>{% for r in result.rows %}<tr>{% for v in r %}<td>{% if v is none %}<span class="muted">NULL</span>{% else %}{{ v }}{% endif %}</td>{% endfor %}</tr>{% endfor %}</tbody>
+</table>
+{% endif %}
+<h2>History</h2>
+<p class="muted">{% if everyone %}Everyone's statements{% else %}Your statements{% endif %} through the gateway, from any
+SQL client and this page, newest first: the latest {{ history | length }}. Each gateway writes them every few seconds,
+and they are kept for {{ keep_days }} days.</p>
+{% if history %}
+<table data-table>
+  <thead><tr><th>When (UTC)</th>{% if everyone %}<th data-dh-filter>User</th>{% endif %}<th>SQL</th><th>Rows</th><th>Time</th><th data-dh-filter>Outcome</th><th>Error</th></tr></thead>
+  <tbody>
+  {% for h in history %}
+  <tr><td><time>{{ h.at.strftime('%Y-%m-%d %H:%M:%S') }}</time></td>{% if everyone %}<td>{{ h.username }}</td>{% endif %}
+      <td><code>{{ h.sql | truncate(300) }}</code></td><td>{{ h.rows if h.rows is not none else '' }}</td>
+      <td>{{ '%.0f' % h.duration_ms }} ms</td>
+      <td>{% if h.refused %}<span class="badge failed">refused</span>{% elif h.error %}<span class="badge failed">failed</span>{% else %}<span class="badge success">ok</span>{% endif %}</td>
+      <td>{{ h.error or '' }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">No statements yet. Run one above, or connect any SQL client with a <a href="/tokens">token</a>.</p>
+{% endif %}
+{% endblock %}
+{% block scripts %}{% include "tables.html" %}{% endblock %}

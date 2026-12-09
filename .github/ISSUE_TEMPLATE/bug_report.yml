@@ -1,0 +1,71 @@
+name: Bug report
+description: Something doesn't work as the README or docs say it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please don't include secrets: redact tokens, passwords and the contents of `deploy/compose/.env`. Security problems go through [private reporting](https://github.com/naaico-tech/drakehouse/security/advisories/new) instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The commands or SQL to run, starting from a fresh `make up` if you can.
+      placeholder: |
+        1. make up
+        2. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment
+      options:
+        - Docker Compose (make up)
+        - Helm chart on kind
+        - Helm chart on another Kubernetes cluster
+        - dbt-drakehouse from outside the stack
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Your best guess is fine.
+      multiple: true
+      options:
+        - Gateway (Flight SQL, grants)
+        - Quack servers
+        - Control plane or admin panel
+        - dbt worker
+        - dbt-drakehouse adapter
+        - Edge (Caddy, TLS)
+        - Helm chart
+        - Docs
+        - Not sure
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The commit (`git rev-parse --short HEAD`) or release you ran.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and architecture, Docker or Kubernetes version, memory given to Docker, and the SQL client if one is involved.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant output, for example from `make logs` or `kubectl logs`. It is shown as code, so no backticks are needed.
+      render: text

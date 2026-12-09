@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Join Limnos{% endblock %}
+{% block main %}
+<h1>Join Limnos</h1>
+<p>You're invited as <strong>{{ username }}</strong>. Choose a password of at least 12 characters, then sign in with it.
+This link works once.</p>
+<form method="post">
+  <input type="text" name="username" value="{{ username }}" autocomplete="username" hidden>
+  <p><label>Password<br><input type="password" name="password" autocomplete="new-password" minlength="12" required autofocus></label></p>
+  <button>Set my password</button>
+</form>
+{% endblock %}

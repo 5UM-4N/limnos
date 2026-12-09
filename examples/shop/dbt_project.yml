@@ -1,0 +1,5 @@
+# A tiny synthetic dbt project for trying the dbt worker. The worker supplies the
+# profile and the target schema, so nothing here names a database or credentials.
+name: shop
+version: "1.0"
+profile: drakehouse

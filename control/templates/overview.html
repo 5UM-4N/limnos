@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Overview{% endblock %}
+{% block main %}
+{% set up = gateways | selectattr('up') | list %}
+{% set quack_down = quack_servers | rejectattr('up') | map(attribute='quack') | list %}
+{% set gateways_down = gateways | rejectattr('up') | map(attribute='gateway') | list %}
+{% set workers_down = dbt_workers | rejectattr('up') | map(attribute='worker') | list %}
+<h1>Overview</h1>
+{% if not quack.ok %}
+<p class="error" role="alert">SQL isn't reachable through the gateway: {{ quack.error }}</p>
+{% endif %}
+{% if quack_down or gateways_down or workers_down %}
+<p class="warning" role="status"><strong>Out of rotation:</strong>
+  {% for kind, names in [('Quack server', quack_down), ('gateway', gateways_down), ('dbt worker', workers_down)] if names %}
+  {{ names | length }} {{ kind }}{{ 's' if names | length > 1 }} ({% for n in names %}<code>{{ n }}</code>{{ ', ' if not loop.last }}{% endfor %}){{ '; ' if not loop.last else '.' }}
+  {% endfor %} See <a href="/workers">Workers</a>.</p>
+{% endif %}
+<ul class="tiles" aria-label="Health">
+  <li{% if quack_down %} data-alert{% endif %}><a href="/workers"><strong>{{ quack_servers | selectattr('up') | list | length }} / {{ quack_servers | length }}</strong>
+    Quack servers up</a></li>
+  <li{% if gateways_down %} data-alert{% endif %}><a href="/workers"><strong>{{ up | length }} / {{ gateways | length }}</strong> gateways up</a></li>
+  <li><a href="/workers"><strong>{{ up | sum(attribute='running') }} / {{ up | sum(attribute='slots') }}</strong> query slots in use</a></li>
+  <li{% if up | sum(attribute='queued') %} data-alert{% endif %}><a href="/workers"><strong>{{ up | sum(attribute='queued') }}</strong> statements waiting for a slot</a></li>
+  <li><a href="/runs"><strong>{{ runs.running }} · {{ runs.queued }}</strong> dbt runs running · queued</a></li>
+  <li{% if failed_day %} data-alert="bad"{% endif %}><a href="/runs"><strong>{{ failed_day }}</strong> runs failed in the last 24 hours</a></li>
+</ul>
+{% if quack.ok %}<p class="muted">SQL answered through the gateway in {{ quack.ms }} ms · DuckDB {{ quack.version }}</p>{% endif %}
+<h2>Latest run per project</h2>
+{% if latest %}
+<table>
+  <tr><th>Project</th><th>Run</th><th>Status</th><th>Queued (UTC)</th><th>Finished</th></tr>
+  {% for r in latest %}
+  <tr><td>{{ r.project }}</td><td><a href="/runs/{{ r.id }}">#{{ r.id }}</a></td><td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
+      <td><time>{{ r.queued_at.strftime('%Y-%m-%d %H:%M:%S') }}</time></td><td><time>{{ r.finished_at.strftime('%Y-%m-%d %H:%M:%S') if r.finished_at else '' }}</time></td></tr>
+  {% endfor %}
+</table>
+{% else %}
+<p class="muted">No runs yet. Add a project on the <a href="/projects">Projects</a> page.</p>
+{% endif %}
+{% endblock %}

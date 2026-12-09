@@ -1,0 +1,14 @@
+# Helm values for the kind targets: the images `make kind-images` builds and loads into the cluster,
+# instead of the published ones from GHCR. Each script still sets the tag (KIND_TAG).
+quack:
+  image:
+    repository: drakehouse/quack
+gateway:
+  image:
+    repository: drakehouse/gateway
+worker:
+  image:
+    repository: drakehouse/worker
+control:
+  image:
+    repository: drakehouse/control

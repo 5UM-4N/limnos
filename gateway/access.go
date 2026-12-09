@@ -1,0 +1,418 @@
+// Per-user access: personal tokens looked up in the control schema, and every statement
+// checked against the caller's data grants from its query plan before it runs.
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/apache/arrow-go/v18/arrow/flight"
+	"github.com/jackc/pgx/v5/pgconn"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+// cacheFor is how long a token's user and grants are reused, so a revoked token, a disabled
+// user or a removed grant stops working within this time.
+const cacheFor = 30 * time.Second
+
+// grant lets a caller read, or with write also change, one lake schema or one table in it.
+type grant struct {
+	schema, table string // table "" is the whole schema
+	write         bool
+}
+
+// principal is who is calling. A break-glass token or a platform admin skips grant checks;
+// the Quack server's own lockdown still applies to them. user and token are the user's and the
+// personal token's ids, 0 for the break-glass token.
+type principal struct {
+	name    string
+	admin   bool
+	grants  []grant
+	user    int64
+	token   int64
+	expires time.Time // zero: never
+}
+
+type principalKey struct{}
+
+func caller(ctx context.Context) *principal {
+	p, _ := ctx.Value(principalKey{}).(*principal)
+	return p
+}
+
+// may reports whether p may read (or write) path: [catalog, schema] or [catalog, schema, table].
+// Only the lake can be granted; DuckDB names are case-insensitive, so grants match that way.
+func (p *principal) may(path []string, write bool) bool {
+	if p.admin {
+		return true
+	}
+	if len(path) < 2 || len(path) > 3 || !strings.EqualFold(path[0], "lake") {
+		return false
+	}
+	for _, g := range p.grants {
+		if strings.EqualFold(g.schema, path[1]) && (g.table == "" || len(path) == 3 && strings.EqualFold(g.table, path[2])) && (g.write || !write) {
+			return true
+		}
+	}
+	return false
+}
+
+// tokens resolves bearer tokens: the break-glass admin token, or personal tokens created in
+// the control plane, read straight from its tables (stored there only as SHA-256 hashes).
+type tokens struct {
+	admin []byte // "Bearer <ADMIN_TOKEN>"
+	pg    *sql.DB
+	mu    sync.Mutex
+	cache map[[32]byte]cached
+	used  map[int64]time.Time // personal tokens used since the last flushUsed, by id
+}
+
+type cached struct {
+	p     *principal
+	err   error // a known token whose user may not run SQL
+	until time.Time
+}
+
+func (t *tokens) authenticate(ctx context.Context) (context.Context, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	v := md.Get("authorization")
+	if len(v) != 1 {
+		return nil, status.Error(codes.Unauthenticated, "missing or invalid token")
+	}
+	if subtle.ConstantTimeCompare([]byte(v[0]), t.admin) == 1 {
+		return context.WithValue(ctx, principalKey{}, &principal{name: "break-glass admin", admin: true}), nil
+	}
+	tok, ok := strings.CutPrefix(v[0], "Bearer ")
+	if !ok || tok == "" {
+		return nil, status.Error(codes.Unauthenticated, "missing or invalid token")
+	}
+	p, err := t.lookup(ctx, sha256.Sum256([]byte(tok)))
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	t.used[p.token] = time.Now()
+	t.mu.Unlock()
+	return context.WithValue(ctx, principalKey{}, p), nil
+}
+
+// flushUsed writes when each token was last used, every interval: one UPDATE for all of them,
+// rather than a write per query. shortcut: uses since the last flush are lost if the gateway
+// stops, so a token's last use can show up to one interval early.
+func (t *tokens) flushUsed(interval time.Duration) {
+	for range time.Tick(interval) {
+		t.mu.Lock()
+		used := t.used
+		t.used = map[int64]time.Time{}
+		t.mu.Unlock()
+		if len(used) == 0 {
+			continue
+		}
+		ids, ats := make([]int64, 0, len(used)), make([]time.Time, 0, len(used))
+		for id, at := range used {
+			ids, ats = append(ids, id), append(ats, at)
+		}
+		_, err := t.pg.Exec(`
+			UPDATE control.api_tokens t SET last_used_at = u.at
+			FROM unnest($1::bigint[], $2::timestamptz[]) AS u(id, at)
+			WHERE t.id = u.id AND (t.last_used_at IS NULL OR t.last_used_at < u.at)`, ids, ats)
+		if err != nil {
+			log.Printf("recording token use failed: %v", err)
+		}
+	}
+}
+
+func (t *tokens) lookup(ctx context.Context, hash [32]byte) (*principal, error) {
+	now := time.Now()
+	t.mu.Lock()
+	c, ok := t.cache[hash]
+	t.mu.Unlock()
+	if ok && now.Before(c.until) {
+		return c.p, c.err
+	}
+	p, err := t.load(ctx, hash[:])
+	if p == nil {
+		if err == nil {
+			err = status.Error(codes.Unauthenticated, "missing or invalid token")
+		}
+		return nil, err // unknown tokens and lookup failures aren't cached
+	}
+	t.mu.Lock()
+	for k, e := range t.cache { // only real tokens are cached, so this stays small
+		if now.After(e.until) {
+			delete(t.cache, k)
+		}
+	}
+	until := now.Add(cacheFor)
+	if !p.expires.IsZero() && p.expires.Before(until) {
+		until = p.expires // so an expiring token stops on time, not up to cacheFor later
+	}
+	t.cache[hash] = cached{p, err, until}
+	t.mu.Unlock()
+	return p, err
+}
+
+// load reads a token's user, permissions and grants. It returns nil, nil for an unknown token.
+func (t *tokens) load(ctx context.Context, hash []byte) (*principal, error) {
+	const user = `
+		SELECT t.id, t.expires_at, u.id, u.username,
+		       coalesce(bool_or('platform.admin' = ANY (r.permissions)), false),
+		       coalesce(bool_or('sql.run' = ANY (r.permissions) OR 'platform.admin' = ANY (r.permissions)), false)
+		FROM control.api_tokens t
+		JOIN control.users u ON u.id = t.user_id
+		LEFT JOIN control.user_roles ur ON ur.user_id = u.id
+		LEFT JOIN control.roles r ON r.name = ur.role
+		WHERE t.token_hash = $1 AND NOT u.disabled  -- a person's token, or a project's CI token
+		GROUP BY t.id, u.id`
+	const grants = `
+		SELECT DISTINCT g.schema_name, coalesce(g.table_name, ''), g.privilege = 'write'
+		FROM control.user_roles ur JOIN control.data_grants g ON g.role = ur.role
+		WHERE ur.user_id = $1`
+	unavailable := func(err error) error {
+		log.Printf("token lookup failed: %v", err)
+		return status.Error(codes.Unavailable, "cannot check tokens right now")
+	}
+	var runSQL bool
+	var expires sql.NullTime
+	p := &principal{}
+	err := t.pg.QueryRowContext(ctx, user, hash).Scan(&p.token, &expires, &p.user, &p.name, &p.admin, &runSQL)
+	var pgErr *pgconn.PgError
+	if errors.Is(err, sql.ErrNoRows) || errors.As(err, &pgErr) && pgErr.Code == "42P01" {
+		// 42P01: no control plane has created its tables yet, so no personal token exists.
+		return nil, nil
+	}
+	if err != nil {
+		return nil, unavailable(err)
+	}
+	p.expires = expires.Time
+	if expires.Valid && !time.Now().Before(expires.Time) {
+		p.expires = time.Time{} // cached for the usual time, since it won't come back
+		return p, status.Error(codes.Unauthenticated, "token has expired")
+	}
+	if !runSQL {
+		return p, status.Errorf(codes.PermissionDenied, "user %s does not have the Run SQL permission", p.name)
+	}
+	rows, err := t.pg.QueryContext(ctx, grants, p.user)
+	if err != nil {
+		return nil, unavailable(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var g grant
+		if err := rows.Scan(&g.schema, &g.table, &g.write); err != nil {
+			return nil, unavailable(err)
+		}
+		p.grants = append(p.grants, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, unavailable(err)
+	}
+	return p, nil
+}
+
+// middleware authenticates every call and passes the caller on in its context.
+func (t *tokens) middleware() flight.ServerMiddleware {
+	return flight.ServerMiddleware{
+		Unary: func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+			ctx, err := t.authenticate(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return h(ctx, req)
+		},
+		Stream: func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+			ctx, err := t.authenticate(ss.Context())
+			if err != nil {
+				return err
+			}
+			return h(srv, authedStream{ss, ctx})
+		},
+	}
+}
+
+// authedStream carries the caller to stream handlers such as DoGet.
+type authedStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s authedStream) Context() context.Context { return s.ctx }
+
+// allow checks q against the caller's grants before it runs on conn. The Quack server plans
+// q without running it, inside the transaction q then runs in (see session), so both see the
+// same catalog and a view replaced in between can't change what runs. Quack refuses bound
+// parameters, so q goes in as a quoted literal. Every statement a client sends reaches Quack
+// through allow, so a ticket or prepared statement handle with made-up SQL gains nothing.
+//
+// It returns the connection q runs on, and a function to call once q is done: conn itself, or
+// for a statement that only reads catalog metadata, a private catalog holding just what the
+// caller may read (see catalog.go).
+func allow(ctx context.Context, conn *sql.Conn, q string) (*sql.Conn, func(), error) {
+	p := caller(ctx)
+	if p == nil {
+		return nil, nil, status.Error(codes.Unauthenticated, "missing or invalid token")
+	}
+	if p.admin || pinned(conn) && txWord(q) != "" { // a pinned model's BEGIN, COMMIT or ROLLBACK (see pin.go)
+		return conn, func() {}, nil
+	}
+	var plan string
+	if err := conn.QueryRowContext(ctx, "SELECT json_serialize_plan("+quote(q)+")::VARCHAR").Scan(&plan); err != nil {
+		return nil, nil, err
+	}
+	reads, writes, catalog, err := tablesIn([]byte(plan))
+	if err != nil {
+		return nil, nil, err
+	}
+	if catalog {
+		if len(reads)+len(writes) > 0 {
+			return nil, nil, status.Error(codes.PermissionDenied, "catalog metadata can't be combined with tables in one statement")
+		}
+		return privateCatalog(ctx, conn, p)
+	}
+	for _, w := range writes {
+		if !p.may(w, true) {
+			return nil, nil, status.Errorf(codes.PermissionDenied, "%s has no write grant on %s", p.name, strings.Join(w, "."))
+		}
+	}
+	for _, r := range reads {
+		if !p.may(r, false) {
+			return nil, nil, status.Errorf(codes.PermissionDenied, "%s has no read grant on %s", p.name, strings.Join(r, "."))
+		}
+	}
+	return conn, func() {}, nil
+}
+
+// Operators that touch no data by themselves. Any operator not listed here, in writeOps or
+// LOGICAL_GET is refused, so a new DuckDB operator fails closed. CHUNK_GET is left out on
+// purpose: DESCRIBE and SHOW compute their rows while planning, from tables the plan doesn't
+// name, so walk counts it as a catalog read.
+var structural = setOf("LOGICAL_PROJECTION", "LOGICAL_FILTER", "LOGICAL_AGGREGATE_AND_GROUP_BY", "LOGICAL_WINDOW",
+	"LOGICAL_UNNEST", "LOGICAL_LIMIT", "LOGICAL_ORDER_BY", "LOGICAL_TOP_N", "LOGICAL_DISTINCT", "LOGICAL_SAMPLE",
+	"LOGICAL_PIVOT", "LOGICAL_EXPRESSION_GET", "LOGICAL_DUMMY_SCAN", "LOGICAL_EMPTY_RESULT", "LOGICAL_DELIM_GET",
+	"LOGICAL_CTE_REF", "LOGICAL_MATERIALIZED_CTE", "LOGICAL_RECURSIVE_CTE", "LOGICAL_JOIN", "LOGICAL_DELIM_JOIN",
+	"LOGICAL_COMPARISON_JOIN", "LOGICAL_ANY_JOIN", "LOGICAL_CROSS_PRODUCT", "LOGICAL_POSITIONAL_JOIN",
+	"LOGICAL_ASOF_JOIN", "LOGICAL_DEPENDENT_JOIN", "LOGICAL_UNION", "LOGICAL_EXCEPT", "LOGICAL_INTERSECT")
+
+// Operators that change the catalog or data, and the field naming what they change.
+var writeOps = map[string]string{
+	"LOGICAL_INSERT": "table_info", "LOGICAL_UPDATE": "table_info", "LOGICAL_DELETE": "table_info",
+	"LOGICAL_MERGE_INTO": "table_info", "LOGICAL_CREATE_TABLE": "info", "LOGICAL_CREATE_VIEW": "info",
+	"LOGICAL_CREATE_SCHEMA": "info", "LOGICAL_ALTER": "info", "LOGICAL_DROP": "info",
+}
+
+// Table functions that read no stored data. Any other scan without a table name is refused.
+var harmless = setOf("system.main.range", "system.main.generate_series", "system.main.unnest")
+
+// tablesIn lists what a json_serialize_plan result reads and writes, as qualified name paths,
+// and whether it reads catalog metadata. It fails closed: a statement that doesn't plan, more
+// than one statement, an operator it doesn't know, a write without a target or a scan without
+// a table name is an error.
+func tablesIn(plan []byte) (reads, writes [][]string, catalog bool, err error) {
+	var root struct {
+		Error   bool   `json:"error"`
+		Type    string `json:"error_type"`
+		Message string `json:"error_message"`
+		Plans   []any  `json:"plans"`
+	}
+	if err := json.Unmarshal(plan, &root); err != nil {
+		return nil, nil, false, status.Error(codes.Internal, "unreadable query plan")
+	}
+	if root.Error {
+		switch root.Type {
+		case "parser", "binder", "catalog", "conversion", "invalid type", "mismatch type":
+			return nil, nil, false, status.Error(codes.InvalidArgument, root.Message)
+		case "permission": // the Quack server's lockdown, such as a file read
+			return nil, nil, false, status.Error(codes.PermissionDenied, root.Message)
+		}
+		return nil, nil, false, status.Errorf(codes.PermissionDenied, "statement refused: it can't be checked against grants (%s)", root.Message)
+	}
+	if len(root.Plans) != 1 {
+		return nil, nil, false, status.Error(codes.InvalidArgument, "send exactly one statement at a time")
+	}
+	err = walk(root.Plans[0], &reads, &writes, &catalog)
+	return reads, writes, catalog, err
+}
+
+func walk(n any, reads, writes *[][]string, catalog *bool) error {
+	switch v := n.(type) {
+	case map[string]any:
+		if t, _ := v["type"].(string); strings.HasPrefix(t, "LOGICAL_") {
+			switch {
+			case t == "LOGICAL_GET":
+				if p := qualified(v["function_data"]); p != nil {
+					*reads = append(*reads, p)
+				} else if fn := strings.Join(namePath(v["qname"]), "."); catalogFns[fn] {
+					*catalog = true
+				} else if !harmless[fn] {
+					return status.Errorf(codes.PermissionDenied, "table function %s is not allowed", fn)
+				}
+			case t == "LOGICAL_CHUNK_GET":
+				*catalog = true
+			case writeOps[t] != "":
+				p := qualified(v[writeOps[t]])
+				if p == nil {
+					return status.Errorf(codes.PermissionDenied, "%s without a target is not allowed", t)
+				}
+				*writes = append(*writes, p)
+			case !structural[t]:
+				return status.Errorf(codes.PermissionDenied, "statements that plan to %s are not allowed", t)
+			}
+		}
+		for _, c := range v { // every field, not only children, so no nested plan is skipped
+			if err := walk(c, reads, writes, catalog); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, c := range v {
+			if err := walk(c, reads, writes, catalog); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// qualified returns m.qualified_name.path, or nil if there is none.
+func qualified(m any) []string {
+	o, _ := m.(map[string]any)
+	return namePath(o["qualified_name"])
+}
+
+// namePath returns m.path. CREATE SCHEMA names its schema as [catalog, schema, ""], so one
+// empty last part is dropped; an empty part anywhere else makes the path unusable (nil).
+func namePath(m any) []string {
+	o, _ := m.(map[string]any)
+	raw, _ := o["path"].([]any)
+	if n := len(raw); n > 1 && raw[n-1] == "" {
+		raw = raw[:n-1]
+	}
+	var out []string
+	for _, x := range raw {
+		s, ok := x.(string)
+		if !ok || s == "" {
+			return nil
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func setOf(xs ...string) map[string]bool {
+	m := make(map[string]bool, len(xs))
+	for _, x := range xs {
+		m[x] = true
+	}
+	return m
+}

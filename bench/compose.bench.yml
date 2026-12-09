@@ -1,0 +1,12 @@
+# Benchmark override for the Compose stack. bench.py layers it on the main file:
+#   docker compose -p drakehouse-bench --project-directory deploy/compose \
+#     -f deploy/compose/docker-compose.yml -f bench/compose.bench.yml up -d --scale quack=2
+# Relative paths resolve against deploy/compose, the project directory.
+services:
+  quack:
+    # Each replica gets its own CPU quota, so two replicas model two servers of that size.
+    cpus: ${QUACK_CPUS:-3}
+    # A hard cap per replica, so memory pressure kills one replica instead of swapping the Docker VM.
+    mem_limit: ${QUACK_MEM_CAP:-1g}
+    volumes:
+      - ../../bench:/bench:ro
