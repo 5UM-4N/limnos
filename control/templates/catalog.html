@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Catalog{% endblock %}
+{% block main %}
+<h1>Catalog</h1>
+<p class="muted">Data sources outside the lake that can be queried through the gateway, each as a catalog of its name, and the roles
+that may read each. You see the tables of the sources you may read. To read another, ask whoever manages users to give you one of its roles.
+For the lake's own tables, see <a href="/lake">Lake</a>.</p>
+{% if error %}<p class="error" role="alert">Could not ask the Quack servers what they have mounted: {{ error }}</p>{% endif %}
+{% for s in sources %}
+<section>
+  <h2><code>{{ s.name }}</code>
+    {% if not s.enabled %}<span class="badge">disabled</span>
+    {% elif s.type != 'postgres' %}<span class="badge">not mounted yet</span>
+    {% elif s.mount and s.mount.state == 'mounted' %}<span class="badge success">mounted</span>
+    {% elif s.mount %}<span class="badge failed">{{ s.mount.state }}</span>
+    {% else %}<span class="badge">unknown</span>{% endif %}
+  </h2>
+  <p>Readable by {% for r in s.roles %}<code>{{ r }}</code>{{ ', ' if not loop.last }}{% else %}<span class="muted">no role yet</span>{% endfor %}.
+    {% if s.mount %}{{ s.mount.tables }} table{{ '' if s.mount.tables == 1 else 's' }}{% if s.picked %} picked{% endif %}
+      {%- if s.mount.mounted_at %}, last changed <time>{{ s.mount.mounted_at.strftime('%Y-%m-%d %H:%M') }}</time>{% endif %}
+      {%- if s.mount.checked_at %}, checked <time>{{ s.mount.checked_at.strftime('%H:%M:%S') }}</time>{% endif %}.{% endif %}
+    {% if s.mount and s.mount.error %}<br><span class="error">{{ s.mount.error }}</span>{% endif %}
+    {% if manage %}<br><span class="muted">Browsed {% if s.checked_at %}<time>{{ s.checked_at.strftime('%Y-%m-%d %H:%M') }}</time>{% if s.check_error %}: {{ s.check_error }}{% endif %}{% else %}never{% endif %}.</span>
+      <a href="/connectors">Manage</a>{% endif %}</p>
+  {% if s.readable and s.tables %}
+  <table>
+    <tr><th>Table</th><th>Columns</th></tr>
+    {% for t in s.tables %}
+    <tr><td><code>{{ s.name }}.{{ t.schema }}.{{ t.name }}</code></td>
+        <td>{% for c in t.columns %}{{ c.column_name }} <span class="muted">{{ c.data_type|lower }}</span>{{ ', ' if not loop.last }}{% endfor %}</td></tr>
+    {% endfor %}
+  </table>
+  {% elif s.readable and s.mount and s.mount.state == 'mounted' %}
+  <p class="muted">No tables mounted.</p>
+  {% endif %}
+</section>
+{% else %}
+<p class="muted">No data sources yet.{% if manage %} Add one on the <a href="/connectors">Connectors</a> page.{% endif %}</p>
+{% endfor %}
+{% endblock %}

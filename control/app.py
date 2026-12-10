@@ -259,7 +259,12 @@ CREATE TABLE IF NOT EXISTS control.connectors (
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
--- Lets a role's users read a source connector's whole catalog through the gateway.
+-- The tables picked to mount, as [[schema, table], ...]; NULL mounts every table its login can read. The gateway
+-- allows reads of only these. checked_at and check_error: when the panel last browsed it, and what went wrong.
+ALTER TABLE control.connectors ADD COLUMN IF NOT EXISTS tables jsonb;
+ALTER TABLE control.connectors ADD COLUMN IF NOT EXISTS checked_at timestamptz;
+ALTER TABLE control.connectors ADD COLUMN IF NOT EXISTS check_error text;
+-- Lets a role's users read a source connector's catalog (its picked tables) through the gateway.
 CREATE TABLE IF NOT EXISTS control.connector_grants (
     role      text NOT NULL REFERENCES control.roles (name) ON DELETE CASCADE,
     connector text NOT NULL REFERENCES control.connectors (name) ON DELETE CASCADE,
@@ -299,7 +304,7 @@ GRANT SELECT (user_id, role) ON control.user_roles TO {role};
 GRANT SELECT (name, permissions) ON control.roles TO {role};
 GRANT SELECT (role, schema_name, table_name, privilege) ON control.data_grants TO {role};
 GRANT SELECT (role, connector) ON control.connector_grants TO {role};
-GRANT SELECT (name, role, enabled) ON control.connectors TO {role};  -- not their options or secrets
+GRANT SELECT (name, role, enabled, tables) ON control.connectors TO {role};  -- not their options or secrets
 GRANT UPDATE (last_used_at) ON control.api_tokens TO {role};
 GRANT INSERT ON control.statement_log TO {role};
 GRANT INSERT, UPDATE ON control.gateways TO {role};
@@ -1224,7 +1229,7 @@ def connector(request: Request, conn: DB, cid: int, user=need("connectors.manage
 
 
 def connectors_page(request, conn, user, editing=None):
-    rows = conn.execute("SELECT id, name, type, role, options, secret IS NOT NULL AS has_secret, enabled, created_at, "
+    rows = conn.execute("SELECT id, name, type, role, options, tables, secret IS NOT NULL AS has_secret, enabled, created_at, "
                         "updated_at FROM control.connectors ORDER BY name").fetchall()
     return page(request, "connectors.html", user, connectors=rows, editing=editing, types=CONNECTOR_TYPES,
                 key_set=CONNECTOR_BOX is not None)
@@ -1282,6 +1287,96 @@ def update_connector(request: Request, conn: DB, cid: int, fields: Fields, user=
     return done(request, "/connectors", ok=True)
 
 
+# What a login may read, as the Quack servers mount it (quack/server.py LIST_TABLES), with what helps pick.
+BROWSE = """
+SELECT n.nspname AS schema, c.relname AS name,
+       CASE c.relkind WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'f' THEN 'foreign table'
+                      ELSE 'table' END AS kind,
+       CASE WHEN c.relkind IN ('r', 'm') AND c.reltuples >= 0 THEN c.reltuples::bigint END AS rows,
+       (SELECT string_agg(a.attname, ', ' ORDER BY a.attnum) FROM pg_attribute a
+        WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) AS columns
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%%'
+  AND has_table_privilege(c.oid, 'SELECT') AND (%(schema)s::text IS NULL OR n.nspname = %(schema)s)
+ORDER BY 1, 2 LIMIT %(limit)s
+"""
+BROWSE_LIMIT = 5000
+
+
+def browse_source(c, secret):
+    """List what a PostgreSQL connector's login can read, connecting from here with that login, read-only and
+    briefly. The password never leaves the server; an error names the host at most."""
+    o = c["options"]
+    with psycopg.connect(host=o["host"], port=o["port"], dbname=o["database"], user=o["user"],
+                         password=secret.get("password") or None, connect_timeout=5, autocommit=True,
+                         options="-c default_transaction_read_only=on -c statement_timeout=15000",
+                         application_name="limnos-browse", row_factory=dict_row) as pg:
+        return pg.execute(BROWSE, {"schema": o.get("schema"), "limit": BROWSE_LIMIT + 1}).fetchall()
+
+
+@app.get("/connectors/{cid}/tables")
+def connector_tables(request: Request, conn: DB, cid: int, user=need("connectors.manage")):
+    """Browse a PostgreSQL source and pick the tables to mount. Records when it was checked and what went wrong."""
+    c = conn.execute("SELECT id, name, type, role, options, secret, tables FROM control.connectors WHERE id = %s",
+                     [cid]).fetchone()
+    if not c:
+        raise HTTPException(404, "No such connector")
+    if c["type"] != "postgres" or c["role"] != "source":
+        bad("Only PostgreSQL sources can be browsed")
+    tables, error = [], None
+    try:
+        secret = json.loads(CONNECTOR_BOX.decrypt(c["secret"])) if c["secret"] and CONNECTOR_BOX else {}
+        tables = browse_source(c, secret)
+    except InvalidToken:
+        error = "Its secret was saved under another CONNECTOR_KEY: enter the password again"
+    except psycopg.Error as e:
+        error = (str(e).strip().splitlines() or [type(e).__name__])[0]
+    conn.execute("UPDATE control.connectors SET checked_at = now(), check_error = %s WHERE id = %s", [error, cid])
+    picked = {tuple(t) for t in c["tables"]} if c["tables"] is not None else None
+    for t in tables:
+        t["key"] = json.dumps([t["schema"], t["name"]])
+        t["picked"] = picked is None or (t["schema"], t["name"]) in picked
+    gone = sorted(picked - {(t["schema"], t["name"]) for t in tables}) if picked and not error else []
+    return page(request, "connector_tables.html", user, connector={k: c[k] for k in ("id", "name", "options")},
+                tables=tables[:BROWSE_LIMIT], more=len(tables) > BROWSE_LIMIT, all=picked is None, gone=gone,
+                error=error)
+
+
+@app.post("/connectors/{cid}/tables")
+async def pick_tables(request: Request, cid: int, user=need("connectors.manage")):
+    """Mount every table the login can read (mode=all), or only the tables ticked (each a JSON [schema, table])."""
+    form = await request.form()
+    if form.get("mode") == "all":
+        tables = None
+    else:
+        tables = []
+        for v in form.getlist("table"):
+            try:
+                t = json.loads(v)
+            except (TypeError, ValueError):
+                bad("A picked table is not valid")
+            if not (isinstance(t, list) and len(t) == 2 and all(isinstance(x, str) and 0 < len(x) <= 63 for x in t)):
+                bad("A picked table is not valid")
+            tables.append(t)
+        if len(tables) > BROWSE_LIMIT:
+            bad(f"Pick at most {BROWSE_LIMIT} tables, or mount them all")
+        tables = sorted(map(list, {tuple(t) for t in tables}))
+    return await run_in_threadpool(save_tables, request, cid, tables, user)
+
+
+def save_tables(request, cid, tables, user):
+    with connect() as conn, conn.transaction():
+        c = conn.execute("UPDATE control.connectors SET tables = %s, updated_at = now() WHERE id = %s "
+                         "AND type = 'postgres' AND role = 'source' RETURNING name",
+                         [None if tables is None else Jsonb(tables), cid]).fetchone()
+        if not c:
+            raise HTTPException(404, "No such PostgreSQL source")
+        audit(conn, user["username"], "connector.tables", c["name"],
+              tables="all" if tables is None else [".".join(t) for t in tables])
+    return done(request, f"/connectors/{cid}/tables", ok=True)
+
+
 @app.post("/connectors/{cid}/delete")
 def delete_connector(request: Request, conn: DB, cid: int, user=need("connectors.manage")):
     with conn.transaction():
@@ -1290,6 +1385,46 @@ def delete_connector(request: Request, conn: DB, cid: int, user=need("connectors
             raise HTTPException(404, "No such connector")
         audit(conn, user["username"], "connector.delete", c["name"])
     return done(request, "/connectors", ok=True)
+
+
+@app.get("/catalog")
+def catalog(request: Request, conn: DB, user=need("view")):
+    """The data sources outside the lake, for finding what exists and whom to ask for access. Everyone sees each
+    source's name, state and the roles that may read it; only those who may read it, or manage connectors, see its
+    tables and columns. Where it connects to and how is never shown here."""
+    sources = conn.execute(
+        "SELECT c.name, c.type, c.enabled, c.tables IS NOT NULL AS picked, c.checked_at, c.check_error, c.updated_at, "
+        "coalesce(array_agg(g.role ORDER BY g.role) FILTER (WHERE g.role IS NOT NULL), '{}') AS roles "
+        "FROM control.connectors c LEFT JOIN control.connector_grants g ON g.connector = c.name "
+        "WHERE c.role = 'source' GROUP BY c.id ORDER BY c.name").fetchall()
+    readable = {r["connector"] for r in conn.execute(
+        "SELECT DISTINCT g.connector FROM control.user_roles ur JOIN control.connector_grants g ON g.role = ur.role "
+        "WHERE ur.user_id = %s", [user["id"]]).fetchall()}
+    sees_all = bool(user["perms"] & {"connectors.manage", "platform.admin"})
+    for s in sources:
+        s["readable"] = sees_all or s["name"] in readable
+    error, mounts, columns = None, {}, {}
+    shown = [s["name"] for s in sources if s["readable"] and s["type"] == "postgres"]
+    try:
+        # shortcut: one Quack server answers for all; they refresh from the same rows, so differ for a moment at most.
+        mounts = {m["name"]: m for m in lake_query("SELECT * FROM memory.main.connector_mounts")}
+        if shown:
+            for r in lake_query("SELECT database_name AS c, schema_name AS s, table_name AS t, column_name, data_type "
+                                "FROM duckdb_columns() WHERE database_name IN (" + ", ".join(map(lit, shown)) + ") "
+                                "ORDER BY 1, 2, 3, column_index"):
+                columns.setdefault(r["c"], {}).setdefault((r["s"], r["t"]), []).append(r)
+    except Exception as e:
+        error = str(e).splitlines()[0]
+    manage = "connectors.manage" in user["perms"]
+    for s in sources:
+        s["mount"] = mounts.get(s["name"])
+        s["tables"] = [{"schema": k[0], "name": k[1], "columns": v} for k, v in columns.get(s["name"], {}).items()]
+        if not manage:  # errors can name the host and login
+            del s["checked_at"], s["check_error"]
+            if s["mount"]:
+                s["mount"] = {**s["mount"], "error": None}
+    return page(request, "catalog.html", user, sources=sources, error=error if manage else error and "unavailable",
+                manage=manage)
 
 
 RUNS = ("SELECT r.id, r.status, r.queued_at, r.started_at, r.finished_at, r.worker, r.requested_by, r.retry_of, "

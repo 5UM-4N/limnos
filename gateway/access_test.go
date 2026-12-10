@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -283,6 +284,7 @@ func TestTablesInFailsClosed(t *testing.T) {
 		{"postgres_query on DuckLake's catalog database", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},"parameters":[{"value":"__ducklake_metadata_lake"},{"value":"SELECT 1"}]}`), codes.PermissionDenied, 0},
 		{"postgres_query on a catalog that isn't a connector's", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},"parameters":[{"value":"pos"},{"value":"SELECT 1"}]}`), codes.PermissionDenied, 0},
 		{"postgres_query without a catalog", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]}}`), codes.PermissionDenied, 0},
+		{"postgres_query without SQL", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},"parameters":[{"value":"pos__pg"}]}`), codes.PermissionDenied, 0},
 		{"a lockdown refusal", `{"error":true,"error_type":"permission","error_message":"file system operations are disabled"}`, codes.PermissionDenied, 0},
 		{"a syntax error", `{"error":true,"error_type":"parser","error_message":"syntax error"}`, codes.InvalidArgument, 0},
 		{"not JSON", `garbage`, codes.Internal, 0},
@@ -295,8 +297,35 @@ func TestTablesInFailsClosed(t *testing.T) {
 	}
 }
 
+// TestConnectorReads checks what a postgres_query scan counts as reading: one table for the SQL of
+// the Quack server's views, the whole connector for anything else.
+func TestConnectorReads(t *testing.T) {
+	pq := func(sql string) string {
+		b, _ := json.Marshal(sql)
+		return `{"error":false,"plans":[{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},` +
+			`"parameters":[{"value":"POS__pg"},{"value":` + string(b) + `}]}]}`
+	}
+	cases := []struct{ sql, want string }{
+		{`SELECT * FROM "public"."orders"`, "|pos|public|orders"},
+		{`SELECT * FROM "we""ird"."a.b"`, `|pos|we"ird|a.b`},
+		{`SELECT * FROM "public"."orders" WHERE true`, "|pos"},
+		{`SELECT * FROM "public"."orders"; SELECT * FROM "hr"."pay"`, "|pos"},
+		{`SELECT * FROM "public"."orders", "hr"."pay"`, "|pos"},
+		{`SELECT * FROM public.orders`, "|pos"},
+		{`select * from "public"."orders"`, "|pos"},
+		{`SELECT * FROM "public"."orders"` + "\n", "|pos"},
+	}
+	for _, c := range cases {
+		reads, _, _, err := tablesIn([]byte(pq(c.sql)))
+		if err != nil || len(reads) != 1 || strings.Join(reads[0], "|") != c.want {
+			t.Errorf("%q: got %v, %v; want %s", c.sql, reads, err, c.want)
+		}
+	}
+}
+
 func TestMay(t *testing.T) {
-	p := &principal{grants: []grant{{schema: "Sales"}, {schema: "crm", table: "regions", write: true}}, sources: []string{"pos"}}
+	p := &principal{grants: []grant{{schema: "Sales"}, {schema: "crm", table: "regions", write: true}}, sources: map[string][][2]string{
+		"pos": nil, "erp": {{"public", "orders"}, {"Sales", "Big Deals"}}, "hr": {}}}
 	cases := []struct {
 		path  []string
 		write bool
@@ -312,10 +341,22 @@ func TestMay(t *testing.T) {
 		{[]string{"memory", "sales", "orders"}, false, false},
 		{[]string{"sales", "orders"}, false, false},
 		{[]string{"lake", "sales", "orders", "x"}, false, false},
-		{[]string{"POS"}, false, true},
-		{[]string{"pos"}, true, false},
-		{[]string{"erp"}, false, false},
+		{[]string{"", "POS"}, false, true},
+		{[]string{"", "pos", "public", "anything"}, false, true},
+		{[]string{"", "pos"}, true, false},
+		{[]string{"", "erp", "public", "orders"}, false, true},
+		{[]string{"", "ERP", "Sales", "Big Deals"}, false, true},
+		{[]string{"", "erp", "sales", "big deals"}, false, false}, // PostgreSQL names: exact
+		{[]string{"", "erp", "public", "customers"}, false, false},
+		{[]string{"", "erp"}, false, false}, // arbitrary SQL needs every table
+		{[]string{"", "erp", "public", "orders"}, true, false},
+		{[]string{"", "hr", "public", "pay"}, false, false},
+		{[]string{"", "hr"}, false, false},
+		{[]string{"", "crm"}, false, false},
+		{[]string{"pos", "public", "anything"}, false, false}, // a qualified name, not a connector read
+		{[]string{"pos"}, false, false},
 		{[]string{"lake"}, false, false},
+		{[]string{""}, false, false},
 	}
 	for _, c := range cases {
 		if got := p.may(c.path, c.write); got != c.want {

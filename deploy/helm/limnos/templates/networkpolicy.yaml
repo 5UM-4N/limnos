@@ -59,8 +59,9 @@ spec:
       ports: [{port: 9494}]
     {{- include "limnos.egressPg" . | indent 4 }}
 ---
-# Control plane: HTTP from the edge. Out to the catalog, the gateways, and the bucket for run
-# artifacts and the Settings page's backup listing.
+# Control plane: HTTP from the edge. Out to the catalog, the gateways, the bucket for run
+# artifacts and the Settings page's backup listing, and the databases of PostgreSQL source
+# connectors, which the Connectors page browses (connectorEgress).
 {{ include "limnos.npMeta" (list . "control") }}
   policyTypes: [Ingress, Egress]
   ingress:
@@ -78,6 +79,9 @@ spec:
     - to:
         {{- include "limnos.peer" (list . "gateway") | nindent 8 }}
       ports: [{port: 31337}]
+    {{- with $np.connectorEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 ---
 # Edge: the one way in, from anywhere. Out to the gateways and the control plane.
 {{ include "limnos.npMeta" (list . "edge") }}

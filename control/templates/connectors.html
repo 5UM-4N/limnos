@@ -11,21 +11,25 @@
 <h1>Connectors</h1>
 <p class="muted">A connector names a database or bucket outside the lake. A PostgreSQL <strong>source</strong> is
 mounted read-only on every Quack server as a catalog of the same name, so a role you let read it (on the
-<a href="/roles">Roles</a> page) can query it, join it with lake tables or copy it into the lake, through the gateway. The Quack servers mount
-connectors when they start: restart them after adding or changing a connector, or a table in it. Other types, and destinations, are kept here but not mounted yet.</p>
+<a href="/roles">Roles</a> page) can query it, join it with lake tables or copy it into the lake, through the gateway. Use <strong>Tables</strong>
+to see what its login can read and pick what to mount; the Quack servers pick up the tables picked, or added in PostgreSQL, within half a minute.
+They attach a connector only when they start, though: restart them after adding one, or changing where or as whom it connects. The
+<a href="/catalog">Catalog</a> page shows what they have mounted. Other types, and destinations, are kept here but not mounted yet.</p>
 {% if not key_set %}
 <p class="error">CONNECTOR_KEY isn't set on the control plane, so connectors can be saved only without passwords or keys.</p>
 {% endif %}
 <table>
-  <tr><th>Name</th><th>Type</th><th>Role</th><th>Where</th><th>Secret</th><th>State</th><th></th></tr>
+  <tr><th>Name</th><th>Type</th><th>Role</th><th>Where</th><th>Tables</th><th>Secret</th><th>State</th><th></th></tr>
   {% for c in connectors %}
   <tr><td><code>{{ c.name }}</code></td><td>{{ types[c.type].label if c.type in types else c.type }}</td><td>{{ c.role }}</td>
-      <td>{{ where(c) }}</td><td>{{ 'stored' if c.has_secret else 'none' }}</td>
+      <td>{{ where(c) }}</td>
+      <td>{% if c.type == 'postgres' and c.role == 'source' %}<a href="/connectors/{{ c.id }}/tables">{{ 'all' if c.tables is none else '%d picked' % c.tables|length }}</a>{% endif %}</td>
+      <td>{{ 'stored' if c.has_secret else 'none' }}</td>
       <td>{% if c.enabled %}<span class="badge success">enabled</span>{% else %}<span class="badge">disabled</span>{% endif %}</td>
       <td><a href="/connectors/{{ c.id }}">Edit</a>
           <form class="inline" method="post" action="/connectors/{{ c.id }}/delete"><button data-confirm="Delete the connector {{ c.name }}?">Delete</button></form></td></tr>
   {% else %}
-  <tr><td colspan="7" class="muted">No connectors yet.</td></tr>
+  <tr><td colspan="8" class="muted">No connectors yet.</td></tr>
   {% endfor %}
 </table>
 
