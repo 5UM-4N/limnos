@@ -127,7 +127,9 @@ def profile(con, sql):
     con.execute("PRAGMA disable_profiling")
     with open("/tmp/profile.json") as f:
         p = json.load(f)
-    ms = lambda s: round(s * 1000, 2)
+    def ms(seconds):
+        return round(seconds * 1000, 2)
+
     planner, physical, query = p["planner"]["total_time"], p["physical_planner"]["total_time"], p["query"]["total_time"]
     optimizer = sum(v for v in p["optimizer"].values() if isinstance(v, (int, float)))
     return dict(wall_ms=round(wall, 1), binding_ms=ms(p["planner"]["binding_time"]), planner_ms=ms(planner),
