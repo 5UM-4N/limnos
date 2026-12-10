@@ -257,3 +257,17 @@ spec:
         - {{ toYaml . | nindent 10 | trim }}
 {{- end }}
 {{- end -}}
+
+{{/* Bytes in a Kubernetes quantity such as 10Gi, 500M or 1073741824. */}}
+{{- define "limnos.bytes" -}}
+{{- $s := toString . -}}
+{{- $n := $s -}}
+{{- $f := 1 -}}
+{{- range $u, $m := dict "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 -}}
+{{- if hasSuffix $u $s -}}{{- $n = trimSuffix $u $s -}}{{- $f = $m -}}{{- end -}}
+{{- end -}}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?$" $n) -}}
+{{- fail (printf "%q is not a quantity of bytes such as 10Gi" $s) -}}
+{{- end -}}
+{{- mulf (float64 $n) $f | floor | int64 -}}
+{{- end -}}

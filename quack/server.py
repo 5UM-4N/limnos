@@ -140,9 +140,47 @@ def refresh(starting=False):
     cur.execute("DELETE FROM connector_mounts WHERE name NOT IN (SELECT unnest(?::VARCHAR[]))", [sorted(seen)])
 
 
+def cgroup(name):
+    """A cgroup v2 limit of this container ("max" when unlimited), or "max" outside one.
+    shortcut: cgroup v1 hosts read as unlimited, so DuckDB's own detection applies there; set MEMORY_LIMIT/THREADS."""
+    try:
+        return open(f"/sys/fs/cgroup/{name}").read().split()
+    except OSError:
+        return ["max"]
+
+
+def default_memory_limit():
+    """75% of the container's memory limit, leaving room for what memory_limit doesn't count (on Kubernetes,
+    resources.limits.memory). None without a limit: DuckDB then takes 80% of the memory it sees."""
+    cap = cgroup("memory.max")[0]
+    return f"{int(cap) * 3 // 4 // 2**20}MiB" if cap.isdigit() else None
+
+
+def default_threads():
+    """The container's CPU limit (on Kubernetes, resources.limits.cpu), rounded down, at least 1. DuckDB 2.0
+    reads the quota itself but rounds it up, running 2 threads on 1.5 CPUs. None without a limit."""
+    quota, *period = cgroup("cpu.max")
+    return max(1, int(quota) // int(period[0])) if quota.isdigit() else None
+
+
+def on(name):
+    return env.get(name, "true").lower() not in ("false", "0", "no", "off")
+
+
 con = duckdb.connect()
-con.execute(f"SET memory_limit = {q(env.get('MEMORY_LIMIT', '1GB'))}")
+memory_limit = env.get("MEMORY_LIMIT") or default_memory_limit()
+if memory_limit:
+    con.execute(f"SET memory_limit = {q(memory_limit)}")
+threads = env.get("THREADS") or default_threads()
+if threads:
+    con.execute(f"SET threads = {int(threads)}")
 con.execute("SET temp_directory = '/tmp/spill'")
+if env.get("MAX_TEMP_DIRECTORY_SIZE"):
+    con.execute(f"SET max_temp_directory_size = {q(env['MAX_TEMP_DIRECTORY_SIZE'])}")
+# Lake data files are never rewritten in place, so cached S3 metadata and Parquet footers don't go stale.
+con.execute(f"SET GLOBAL enable_http_metadata_cache = {on('HTTP_METADATA_CACHE')}")
+con.execute(f"SET GLOBAL parquet_metadata_cache = {on('PARQUET_METADATA_CACHE')}")
+con.execute(f"SET GLOBAL enable_external_file_cache = {on('EXTERNAL_FILE_CACHE')}")
 con.execute("LOAD quack; LOAD ducklake; LOAD httpfs; LOAD postgres")
 
 con.execute(

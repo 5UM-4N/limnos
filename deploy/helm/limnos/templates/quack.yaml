@@ -57,8 +57,22 @@ spec:
               {{- include "limnos.secretEnv" (list . "quack-token") | nindent 14 }}
             - name: CONNECTOR_KEY
               {{- include "limnos.secretEnv" (list . "connector-key") | nindent 14 }}
+            {{- with $pool.memoryLimit | default .Values.quack.memoryLimit }}
             - name: MEMORY_LIMIT
-              value: {{ $pool.memoryLimit | default .Values.quack.memoryLimit | quote }}
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $pool.threads | default .Values.quack.threads }}
+            - name: THREADS
+              value: {{ . | quote }}
+            {{- end }}
+            - name: MAX_TEMP_DIRECTORY_SIZE
+              value: {{ printf "%dMiB" (div (mul (include "limnos.bytes" .Values.quack.spill.sizeLimit | int64) 9) 10485760) | quote }}
+            - name: HTTP_METADATA_CACHE
+              value: {{ .Values.quack.caches.httpMetadata | quote }}
+            - name: PARQUET_METADATA_CACHE
+              value: {{ .Values.quack.caches.parquetMetadata | quote }}
+            - name: EXTERNAL_FILE_CACHE
+              value: {{ .Values.quack.caches.externalFile | quote }}
             - name: QUACK_LISTEN
               value: quack:0.0.0.0:9494
             - name: QUACK_TLS_CERT
@@ -89,7 +103,15 @@ spec:
             - name: tls
               mountPath: /tls
               readOnly: true
+            - name: spill
+              mountPath: /tmp/spill
       volumes:
+        - name: spill
+          emptyDir:
+            sizeLimit: {{ .Values.quack.spill.sizeLimit }}
+            {{- with .Values.quack.spill.medium }}
+            medium: {{ . }}
+            {{- end }}
         - name: tls
           secret:
             secretName: {{ include "limnos.quackTlsSecret" . }}
