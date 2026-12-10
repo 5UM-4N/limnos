@@ -62,16 +62,16 @@ python3 bench/bench.py sessions --step 32 --max 128
 
 TPC-H and the dashboard mix are the fixed suite: run them before and after a change, with the same settings, and compare the JSON.
 
-Load TPC-H into `lake.tpch` at scale factor `--sf` (default 1, about 6 million `lineitem` rows). The Quack servers can't install extensions, so the client generates the data with DuckDB's `tpch` extension (downloaded into the client container) and pushes it through the server in chunks of 100,000 rows, then has the server merge the chunks' files:
+Load TPC-H into `lake.tpch` at scale factor `--sf` (default 1, about 6 million `lineitem` rows). The Quack servers can't install extensions, so the client generates the data with DuckDB's `tpch` extension (downloaded into the client container) and pushes each table through the server in one statement:
 
 ```bash
 python3 bench/bench.py tpch-load --sf 1
 ```
 
-Run the 22 TPC-H queries on one session, one warm-up and then `--runs` timed runs each (default 3), reporting the median and p95 per query:
+Run the 22 TPC-H queries on one session, one warm-up and then `--runs` timed runs each (default 20), reporting the median and p95 per query. With fewer than 20 runs it reports the slowest run (`max`) instead of p95:
 
 ```bash
-python3 bench/bench.py tpch --runs 3
+python3 bench/bench.py tpch --runs 20
 ```
 
 The dashboard mix needs the TPC-H tables. At each level of `--levels` (default 1, 8 and 32) that many sessions run short, selective queries for `--duration` seconds (default 30): point lookups of an order and a customer, one customer's orders by status, and small group-bys over the last one to four weeks of orders, with random keys and windows. It reports p50, p95 and p99 latency, throughput, and how long sessions took to open. This is the workload where per-query overhead (session setup, planning) dominates:
@@ -80,7 +80,7 @@ The dashboard mix needs the TPC-H tables. At each level of `--levels` (default 1
 python3 bench/bench.py dashboard --levels 1,8,32
 ```
 
-Each client starts its clock once all its sessions are open: opening a session takes seconds, longer when many open at once.
+Each client container drives at most `--per-client` sessions (default 8), so one Python process's GIL doesn't cap throughput. Each client starts its clock once all its sessions are open: opening a session takes seconds, longer when many open at once.
 
 ## Results
 
@@ -90,9 +90,10 @@ Each client starts its clock once all its sessions are open: opening a session t
 |---|---|
 | `mode`, `timestamp` | What ran, and when (UTC). |
 | `commit`, `dirty` | `HEAD` (or `GITHUB_SHA`), and whether the checkout had uncommitted changes. |
-| `settings` | `replicas`, `quack_cpus`, `quack_memory_limit`, `quack_mem_cap`, `client_mem`, and the CPUs Docker has. |
+| `server` | What replica 1 reports it runs with: `version`, `threads`, `memory_limit`, every setting whose name contains `cache`, and the number of replicas running. |
+| `requested` | What the run asked for: `replicas`, `quack_cpus`, `quack_memory_limit`, `quack_mem_cap`, `client_mem`, and the CPUs Docker has. |
 | `params` | The mode's options, such as `runs` or `duration`. |
-| `results` | `tpch`: per query, `median_s`, `p95_s`, `warmup_s` and every timed run. `dashboard` and `read`: per level, query and error counts, `p50_s`, `p95_s`, `p99_s`, `per_second`; `dashboard` adds the same per query kind (`by_query`) and session open times. |
+| `results` | `tpch`: per query, `median_s`, `p95_s` (or `max_s` under 20 runs), `warmup_s` and every timed run. `dashboard` and `read`: per level, query and error counts, `p50_s`, `p95_s`, `p99_s`, `per_second`; `dashboard` adds the same per query kind (`by_query`) and session open times. |
 
 The [Bench workflow](../.github/workflows/bench.yml) runs a small version nightly and on demand (TPC-H SF 0.1, dashboard at 1 and 8 sessions, on a shared runner) and uploads the JSON as the artifact `bench-<commit>`. Shared runners are noisy: compare runs against each other, not against numbers from another machine.
 
@@ -108,4 +109,5 @@ python3 bench/bench.py down
 
 - Replicas on one Docker host share its CPUs. Without a `QUACK_CPUS` quota, two replicas measure contention on one machine, not scale-out.
 - Measured numbers are not kept in the repository.
-- `tpch-load` sends from one client thread in chunks under one row group: with more threads, or larger uploads, the Quack client opens further HTTP connections that don't take `ca_cert_file`, and the upload fails TLS verification (DuckDB 2.0.1).
+- Clients set `ca_cert_file` with `SET GLOBAL`, as the gateway does. A session-level `SET` reaches only the first HTTP connection, so an upload past one row group or a large result fails TLS verification.
+- `read` reports `median_s` interpolated, as it did before the suite was added; `p95_s` and `p99_s` are nearest-rank.

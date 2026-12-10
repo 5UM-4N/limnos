@@ -30,10 +30,16 @@ def quote(value):
     return "'" + value.replace("'", "''") + "'"
 
 
+def set_ca(con):
+    # GLOBAL, as the gateway sets it: a session-level setting reaches only the first HTTP connection, and a
+    # transfer that opens more (an upload past one row group, a large result) fails TLS verification.
+    con.execute(f"SET GLOBAL ca_cert_file = {quote(CA)}")
+
+
 def session():
     con = duckdb.connect(config={"threads": 1})  # the client only receives results
     if CA:
-        con.execute(f"SET ca_cert_file = {quote(CA)}")
+        set_ca(con)
     con.execute(f"ATTACH {quote(URI)} AS s (TOKEN {quote(TOKEN)})")
     con.execute("CONNECT s")
     return con
@@ -51,6 +57,16 @@ def info(_):
     files, size = con.execute(
         "SELECT count(*), sum(data_file_size_bytes) FROM ducklake_list_files('lake', 'bench_events')").fetchone()
     return dict(threads=threads, memory_limit=mem, version=version, rows=rows, files=files, bytes=int(size))
+
+
+def server(_):
+    """What the server runs with, as it reports it: the results JSON records this, not the requested settings."""
+    con = session()
+    version, threads, mem = con.execute(
+        "SELECT version(), current_setting('threads'), current_setting('memory_limit')").fetchone()
+    caches = dict(con.execute("SELECT name, value FROM duckdb_settings() WHERE name LIKE '%cache%' ORDER BY name")
+                  .fetchall())
+    return dict(version=version, threads=threads, memory_limit=mem, caches=caches)
 
 
 def sql(args):
@@ -116,32 +132,19 @@ def tpch_local(path=":memory:", **config):
 
 def tpch_load(args):
     """Generate TPC-H locally, then push each table into the lake through the Quack server."""
-    # Uploads fail TLS verification once they go out on more than one HTTP connection: the others don't take
-    # ca_cert_file (DuckDB 2.0.1 quack). One thread and chunks under one row group (122880 rows) keep it to one.
-    loc = tpch_local("/tmp/tpch.duckdb", threads=1)  # on disk: SF 1 doesn't fit the client's memory cap
+    loc = tpch_local("/tmp/tpch.duckdb")  # on disk: SF 1 doesn't fit the client's memory cap
     t0 = time.time()
     loc.execute(f"CALL dbgen(sf = {args.sf})")
     times = {"dbgen": round(time.time() - t0, 1)}
     if CA:
-        loc.execute(f"SET ca_cert_file = {quote(CA)}")
+        set_ca(loc)
     loc.execute(f"ATTACH {quote(URI)} AS s (TOKEN {quote(TOKEN)})")
     loc.execute("CREATE SCHEMA IF NOT EXISTS s.lake.tpch")
     for (t,) in loc.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = 'tpch'").fetchall():
         t0 = time.time()
-        rows = loc.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
-        for i in range(0, max(rows, 1), CHUNK):
-            part = f"SELECT * FROM {t} WHERE rowid >= {i} AND rowid < {i + CHUNK}"
-            loc.execute(f"CREATE OR REPLACE TABLE s.lake.tpch.{t} AS {part}" if i == 0 else
-                        f"INSERT INTO s.lake.tpch.{t} {part}")
+        loc.execute(f"CREATE OR REPLACE TABLE s.lake.tpch.{t} AS SELECT * FROM tpch.main.{t}")
         times[t] = round(time.time() - t0, 1)
-    # Each chunk committed its own Parquet file: merge them, so queries read files the size one load would write.
-    t0 = time.time()
-    session().execute("CALL ducklake_merge_adjacent_files('lake')")
-    times["merge"] = round(time.time() - t0, 1)
     return times
-
-
-CHUNK = 100_000
 
 
 def tpch(args):
@@ -255,7 +258,7 @@ def rss_mb():
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["info", "sql", "read", "write", "sessions", "tpch_load", "tpch", "dashboard"])
+    p.add_argument("mode", choices=["info", "server", "sql", "read", "write", "sessions", "tpch_load", "tpch", "dashboard"])
     p.add_argument("--sf", type=float, default=1)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--sql")

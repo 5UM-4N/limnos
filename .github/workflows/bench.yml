@@ -10,7 +10,7 @@ on:
         default: "0.1"
       runs:
         description: Timed runs per TPC-H query
-        default: "3"
+        default: "20"
       levels:
         description: Dashboard session counts
         default: "1,8"
@@ -37,7 +37,7 @@ jobs:
       QUACK_MEMORY_LIMIT: 1GB
       QUACK_MEM_CAP: 1536m
       SF: ${{ inputs.sf || '0.1' }}
-      RUNS: ${{ inputs.runs || '3' }}
+      RUNS: ${{ inputs.runs || '20' }}
       LEVELS: ${{ inputs.levels || '1,8' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

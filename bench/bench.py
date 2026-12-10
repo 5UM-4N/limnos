@@ -76,9 +76,10 @@ def summarize_read(queries, start_at, digits=2):
     ok = [q[1] for q in queries if not q[2]]
     errors = [q[2] for q in queries if q[2]]
     end = max(q[0] + q[1] for q in queries)
-    p = {f"p{n}_s": round(pct(ok, n), digits) if ok else None for n in (50, 95, 99)}
+    p = {f"p{n}_s": round(pct(ok, n), digits) if ok else None for n in (95, 99)}
+    median = round(statistics.median(ok), digits) if ok else None  # interpolated, as read reported it before
     return dict(queries=len(ok), errors=len(errors), first_error=errors[0] if errors else None,
-                median_s=p["p50_s"], **p, per_minute=round(len(ok) / (end - start_at) * 60, 1),
+                median_s=median, p50_s=median, **p, per_minute=round(len(ok) / (end - start_at) * 60, 1),
                 per_second=round(len(ok) / (end - start_at), 1), wall_s=round(end - start_at, 1))
 
 
@@ -93,7 +94,8 @@ def save(a, mode, results, **params):
     out.write_text(json.dumps(dict(
         mode=mode, timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         commit=os.environ.get("GITHUB_SHA") or git("rev-parse", "HEAD"), dirty=bool(git("status", "--porcelain")),
-        settings=dict(replicas=a.replicas, quack_cpus=os.environ.get("QUACK_CPUS", "3"),
+        server=dict(run_client(1, "server"), replicas=len(replica_ids())),
+        requested=dict(replicas=a.replicas, quack_cpus=os.environ.get("QUACK_CPUS", "3"),
                       quack_memory_limit=os.environ.get("QUACK_MEMORY_LIMIT", "256MB"),
                       quack_mem_cap=os.environ.get("QUACK_MEM_CAP", "1g"), client_mem=CLIENT_MEM,
                       docker_cpus=subprocess.run(["docker", "info", "--format", "{{.NCPU}}"], capture_output=True,
@@ -160,8 +162,9 @@ def cmd_tpch_load(a):
 
 
 def cmd_tpch(a):
+    tail = "p95" if a.runs >= 20 else "max"  # fewer runs than 20 have no meaningful p95
     print(f"TPC-H through one Quack server, {a.runs} runs per query after one warm-up")
-    print("| query | median s | p95 s | warm-up s |")
+    print(f"| query | median s | {tail} s | warm-up s |")
     print("|---|---|---|---|")
     rows = []
     for nr, r in run_client(1, "tpch", "--runs", a.runs).items():
@@ -170,8 +173,10 @@ def cmd_tpch(a):
             print(f"| Q{int(nr):02d} | error: {r['error']} | | |")
             continue
         rows.append(dict(query=int(nr), median_s=round(statistics.median(r["times"]), 3),
-                         p95_s=round(pct(r["times"], 95), 3), warmup_s=round(r["warmup"], 3), times=r["times"]))
-        print(f"| Q{int(nr):02d} | {rows[-1]['median_s']} | {rows[-1]['p95_s']} | {rows[-1]['warmup_s']} |", flush=True)
+                         **{f"{tail}_s": round(pct(r["times"], 95) if tail == "p95" else max(r["times"]), 3)},
+                         warmup_s=round(r["warmup"], 3), times=r["times"]))
+        print(f"| Q{int(nr):02d} | {rows[-1]['median_s']} | {rows[-1][f'{tail}_s']} | {rows[-1]['warmup_s']} |",
+              flush=True)
     ok = [r["median_s"] for r in rows if "median_s" in r]
     print(f"sum of medians: {sum(ok):.2f}s, errors: {len(rows) - len(ok)}")
     save(a, "tpch", rows, runs=a.runs)
@@ -186,8 +191,9 @@ def cmd_dashboard(a):
         split = split_sessions(level, a.replicas)
         # Sessions open slowly, and more slowly together (16 at once: about 7 s each on 2 CPUs).
         start_at = time.time() + 10 + 0.5 * max(split)
+        # One client process drives at most --per-client sessions, so the client's GIL doesn't cap throughput.
         procs = [client(i + 1, "dashboard", "--sessions", n, "--duration", a.duration, "--start-at", start_at)
-                 for i, n in enumerate(split) if n]
+                 for i, total in enumerate(split) for n in split_sessions(total, -(-total // a.per_client)) if n]
         rs = [result(p) for p in procs]
         queries = [q for r in rs for q in r["queries"]]
         connect = [c for r in rs for c in r["connect_s"]]
@@ -204,7 +210,7 @@ def cmd_dashboard(a):
               f"| {ms['p99_s']} | {s['per_second']} | {s['connect_p50_s']} |", flush=True)
         if s["first_error"]:
             print(f"first error: {s['first_error']}")
-    save(a, "dashboard", rows, duration=a.duration)
+    save(a, "dashboard", rows, duration=a.duration, per_client=a.per_client)
 
 
 def cmd_write(a):
@@ -263,8 +269,9 @@ if __name__ == "__main__":
     sub.choices["sessions"].add_argument("--step", type=int, default=64)
     sub.choices["sessions"].add_argument("--max", type=int, default=1024)
     sub.choices["tpch-load"].add_argument("--sf", type=float, default=1)
-    sub.choices["tpch"].add_argument("--runs", type=int, default=3)
+    sub.choices["tpch"].add_argument("--runs", type=int, default=20)
     sub.choices["dashboard"].add_argument("--levels", default="1,8,32")
     sub.choices["dashboard"].add_argument("--duration", type=float, default=30)
+    sub.choices["dashboard"].add_argument("--per-client", type=int, default=8)
     a = p.parse_args()
     globals()[f"cmd_{a.cmd.replace('-', '_')}"](a)
