@@ -97,6 +97,52 @@ Each client container drives at most `--per-client` sessions (default 8), so one
 
 The [Bench workflow](../.github/workflows/bench.yml) runs a small version nightly and on demand (TPC-H SF 0.1, dashboard at 1 and 8 sessions, on a shared runner) and uploads the JSON as the artifact `bench-<commit>`. Shared runners are noisy: compare runs against each other, not against numbers from another machine.
 
+## Baseline
+
+The Phase 0 baseline, recorded before the Quack servers were sized to their containers. It is the [Bench workflow](../.github/workflows/bench.yml) run on `master` at `812551f` ([run 48643195036](https://github.com/naaico-tech/limnos/actions/runs/48643195036), artifact `bench-812551ff349fc58b82b88c6552ea922771dd2c06`), on a shared `ubuntu-24.04` runner. Its server reported DuckDB v2.0.1, 2 threads, `memory_limit` 953.6 MiB and one replica, with the external file cache on and the HTTP and Parquet metadata caches off. Clients connect to the Quack server directly, so these numbers leave out the gateway.
+
+TPC-H at SF 0.1, 20 timed runs per query after one warm-up:
+
+| Measure | Value |
+|---|---|
+| Sum of the 22 query medians | 0.371 s |
+| Fastest query | Q6, 8 ms median |
+| Slowest queries | Q21 28 ms, Q9 27 ms, Q8 26 ms (medians) |
+| p95 | within 1 to 4 ms of the median for every query |
+
+Dashboard mix, 20 seconds per level:
+
+| Sessions | Queries | Errors | p50 | p95 | p99 | Queries per second |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 3,443 | 0 | 5.4 ms | 9.2 ms | 11.3 ms | 172 |
+| 8 | 4,167 | 0 | 37.2 ms | 61.4 ms | 71.2 ms | 208 |
+
+From 1 to 8 sessions, throughput rises 21% while p50 grows about 7 times: one 2-CPU server is close to saturated at 8 sessions.
+
+What it can't show:
+
+- Gateway costs. [`docs/perf/phase0-profile.md`](../docs/perf/phase0-profile.md) measured about 25 ms of gateway overhead per short checked read (grant-check plan, `BEGIN` and `COMMIT` round trips) on a laptop. Watch `limnos_gateway_stage_seconds` for that.
+- Scan speed. At SF 0.1 every TPC-H query takes 8 to 28 ms, so the suite mostly measures fixed per-query costs. Changes to memory and caching need a larger scale factor to show.
+- One run's noise. Compare against several nightly runs, not this one alone.
+
+### Compared with other systems
+
+No other system has run this suite, and published benchmarks don't match it: audited TPC-H results start at SF 100 on large clusters, and ClickBench uses another dataset. The rows below other than Limnos's are typical small-query latencies as commonly reported, not measurements, and only show which class of system Limnos sits in.
+
+| System | Typical small query | Why |
+|---|---|---|
+| DuckDB in-process | low single-digit ms at SF 0.1 | no network, no catalog database |
+| **Limnos, Quack direct (above)** | **5 ms dashboard p50, 8 to 28 ms TPC-H** | TLS round trip, DuckLake catalog lookups in PostgreSQL, Parquet through S3 (cached) |
+| Limnos through the gateway | about 25 ms more (laptop profile) | grant-check plan, transaction round trips |
+| ClickHouse | single-digit ms | single-node execution, no scheduling step |
+| Trino | about 100 ms and up | the coordinator plans and schedules tasks across workers |
+| Spark SQL | hundreds of ms to seconds | job and stage scheduling |
+| Snowflake, BigQuery | about 100 ms to over a second (less from their result caches) | compilation and cloud-service overhead |
+
+- Short queries: each Limnos query runs on one server with no distribution step, so it avoids the start-up cost of distributed engines. Most of its 8 to 28 ms is overhead, not query work, and through the gateway the overhead is larger than the query.
+- Large scans: distributed engines split one query across many machines; a Limnos query uses one server's threads. The gap shows only at scale factors well above 0.1.
+- Concurrency: distributed warehouses add nodes or clusters as users grow. Limnos adds Quack replicas, but each query still runs on one server.
+
 ## Stop
 
 Stop the stack and delete its volumes:
@@ -108,6 +154,6 @@ python3 bench/bench.py down
 ## Notes
 
 - Replicas on one Docker host share its CPUs. Without a `QUACK_CPUS` quota, two replicas measure contention on one machine, not scale-out.
-- Measured numbers are not kept in the repository.
+- Apart from the [baseline](#baseline), measured numbers are not kept in the repository.
 - Clients set `ca_cert_file` with `SET GLOBAL`, as the gateway does. A session-level `SET` reaches only the first HTTP connection, so an upload past one row group or a large result fails TLS verification.
 - `read` reports `median_s` interpolated, as it did before the suite was added; `p95_s` and `p99_s` are nearest-rank.
