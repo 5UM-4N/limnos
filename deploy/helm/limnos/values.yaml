@@ -34,11 +34,12 @@ quack:
     repository: ghcr.io/naaico-tech/limnos-quack
     tag: "0.1.0"
     pullPolicy: IfNotPresent
-  # DuckDB memory_limit. Empty: 75% of resources.limits.memory, as the server reads it from its
-  # container. Set it to override; keep it well under the container memory limit.
+  # DuckDB memory_limit. Empty: 75% of resources.limits.memory. Set it to override; keep it well
+  # under the container memory limit. A pool's own memoryLimit, then its own resources, win over this.
   memoryLimit: ""
-  # DuckDB threads. Empty: resources.limits.cpu, or without a limit resources.requests.cpu, rounded
-  # down, at least 1 (1 with the request below). Without either, every core of the node.
+  # DuckDB threads. Empty: resources.limits.cpu rounded down, at least 1. Without a CPU limit (as
+  # below) it is left to DuckDB, which runs a thread per node core, so a pod can use idle cores. A
+  # pool's own threads, then its own resources, win over this.
   threads: ""
   resources:
     requests:
@@ -46,14 +47,15 @@ quack:
       memory: 512Mi
     limits:
       memory: 1Gi
-  # In-memory caches, on by default: S3 object metadata, Parquet footers, and the data of the
-  # files read (the external file cache, within memoryLimit).
+  # In-memory caches. The external file cache (data of the files read, within memoryLimit) is on.
+  # The S3 metadata and Parquet footer caches are off until a benchmark shows they help.
   caches:
-    httpMetadata: true
-    parquetMetadata: true
+    httpMetadata: false
+    parquetMetadata: false
     externalFile: true
   # Statements bigger than memoryLimit spill to an emptyDir of at most this size (node disk, or
-  # memory with medium: Memory, where it counts against the memory limit). DuckDB stops spilling
+  # memory with medium: Memory, where it counts against the memory limit: the chart then refuses a
+  # sizeLimit that, with memoryLimit, exceeds resources.limits.memory). DuckDB stops spilling
   # at 90% of it, so a statement fails before the pod would be evicted.
   spill:
     sizeLimit: 10Gi

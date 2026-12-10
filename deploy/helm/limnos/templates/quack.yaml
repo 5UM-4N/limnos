@@ -57,15 +57,33 @@ spec:
               {{- include "limnos.secretEnv" (list . "quack-token") | nindent 14 }}
             - name: CONNECTOR_KEY
               {{- include "limnos.secretEnv" (list . "connector-key") | nindent 14 }}
-            {{- with $pool.memoryLimit | default .Values.quack.memoryLimit }}
+            {{- /* Each setting: the pool's own, else from the pool's resources, else the global one, else from the
+                 global resources. Without a limit, MEMORY_LIMIT and THREADS are left to server.py and DuckDB. */}}
+            {{- $own := $pool.resources }}
+            {{- $res := $own | default .Values.quack.resources | default dict }}
+            {{- $memCap := dig "limits" "memory" "" $res }}
+            {{- $cpuCap := dig "limits" "cpu" "" $res }}
+            {{- $mem := $pool.memoryLimit }}
+            {{- if and (not $mem) $own $memCap }}{{ $mem = include "limnos.memoryLimit" $memCap }}{{ end }}
+            {{- if not $mem }}{{ $mem = .Values.quack.memoryLimit }}{{ end }}
+            {{- if and (not $mem) $memCap }}{{ $mem = include "limnos.memoryLimit" $memCap }}{{ end }}
+            {{- $threads := $pool.threads }}
+            {{- if and (not $threads) $own $cpuCap }}{{ $threads = include "limnos.cpuThreads" $cpuCap }}{{ end }}
+            {{- if not $threads }}{{ $threads = .Values.quack.threads }}{{ end }}
+            {{- if and (not $threads) $cpuCap }}{{ $threads = include "limnos.cpuThreads" $cpuCap }}{{ end }}
+            {{- if eq (toString .Values.quack.spill.medium) "Memory" }}
+            {{- /* A spill in memory counts against the container's limit, next to DuckDB's own memory. */}}
+            {{- if not (and $mem $memCap) }}
+            {{- fail (printf "quack.spill.medium Memory needs resources.limits.memory in pool %s" $pool.name) }}
+            {{- end }}
+            {{- if gt (add (include "limnos.bytes" .Values.quack.spill.sizeLimit | int64) (include "limnos.bytes" $mem | int64)) (include "limnos.bytes" $memCap | int64) }}
+            {{- fail (printf "pool %s: quack.spill.sizeLimit %v plus memory limit %v is more than resources.limits.memory %v, so spilling to memory could get the pod OOM-killed: lower memoryLimit or spill.sizeLimit" $pool.name .Values.quack.spill.sizeLimit $mem $memCap) }}
+            {{- end }}
+            {{- end }}
+            {{- with $mem }}
             - name: MEMORY_LIMIT
               value: {{ . | quote }}
             {{- end }}
-            {{- $res := $pool.resources | default .Values.quack.resources | default dict }}
-            {{- $cpu := dig "limits" "cpu" (dig "requests" "cpu" "" $res) $res }}
-            {{- /* server.py reads a CPU limit itself, but not a request: without a limit DuckDB would run a thread per node core. */}}
-            {{- $threads := $pool.threads | default .Values.quack.threads }}
-            {{- if and (not $threads) $cpu }}{{ $threads = include "limnos.cpuThreads" $cpu }}{{ end }}
             {{- with $threads }}
             - name: THREADS
               value: {{ . | quote }}
