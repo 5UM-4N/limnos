@@ -1,8 +1,8 @@
-# Quack concurrency benchmark
+# Quack benchmark
 
-A small harness for measuring how Quack servers behave under concurrent sessions: heavy reads on one and on two replicas, concurrent DuckLake writes, and how many sessions one server holds. It runs on the Compose stack plus [`compose.bench.yml`](compose.bench.yml), under its own Compose project (`limnos-bench` by default), so it does not touch a `make up` stack.
+A small harness for measuring how Quack servers behave: a fixed suite (TPC-H and a dashboard mix) that later changes are compared against, plus concurrency probes: heavy reads on one and on two replicas, concurrent DuckLake writes, and how many sessions one server holds. It runs on the Compose stack plus [`compose.bench.yml`](compose.bench.yml), under its own Compose project (`limnos-bench` by default), so it does not touch a `make up` stack.
 
-[`bench.py`](bench.py) starts only the Quack servers and their dependencies, not the gateway or the dbt worker. It starts each client ([`client.py`](client.py)) in its own container from the Quack image and prints the results as Markdown tables. Each client connects to one replica over TLS, as the gateway does, so client CPU and memory stay out of the server's caps. Each client session is its own DuckDB instance (about 10 MB) holding one Quack connection, because cursors on one instance share a single Quack connection.
+[`bench.py`](bench.py) starts only the Quack servers and their dependencies, not the gateway or the dbt worker. It starts each client ([`client.py`](client.py)) in its own container from the Quack image and prints the results as Markdown tables. `read`, `tpch` and `dashboard` also write them as JSON (see [Results](#results)). Each client connects to one replica over TLS, as the gateway does, so client CPU and memory stay out of the server's caps. Each client session is its own DuckDB instance (about 10 MB) holding one Quack connection, because cursors on one instance share a single Quack connection.
 
 ## Settings
 
@@ -14,7 +14,7 @@ A small harness for measuring how Quack servers behave under concurrent sessions
 | `BENCH_CLIENT_MEM` | `2g` | Memory cap for each client container. |
 | `COMPOSE_PROJECT_NAME` | `limnos-bench` | Compose project to run under. |
 
-Credentials come from `deploy/compose/.env` if it exists, otherwise from `.env.example`. Clients take the server's address, token and CA file from the replica they connect to.
+Credentials come from `deploy/compose/.env`, which `up` writes with random secrets if it is missing, as `make up` does. Clients take the server's address, token and CA file from the replica they connect to.
 
 ## Run it
 
@@ -58,6 +58,46 @@ Open sessions on one server in steps of `--step`, up to `--max`, running a trivi
 python3 bench/bench.py sessions --step 32 --max 128
 ```
 
+## The suite
+
+TPC-H and the dashboard mix are the fixed suite: run them before and after a change, with the same settings, and compare the JSON.
+
+Load TPC-H into `lake.tpch` at scale factor `--sf` (default 1, about 6 million `lineitem` rows). The Quack servers can't install extensions, so the client generates the data with DuckDB's `tpch` extension (downloaded into the client container) and pushes it through the server in chunks of 100,000 rows, then has the server merge the chunks' files:
+
+```bash
+python3 bench/bench.py tpch-load --sf 1
+```
+
+Run the 22 TPC-H queries on one session, one warm-up and then `--runs` timed runs each (default 3), reporting the median and p95 per query:
+
+```bash
+python3 bench/bench.py tpch --runs 3
+```
+
+The dashboard mix needs the TPC-H tables. At each level of `--levels` (default 1, 8 and 32) that many sessions run short, selective queries for `--duration` seconds (default 30): point lookups of an order and a customer, one customer's orders by status, and small group-bys over the last one to four weeks of orders, with random keys and windows. It reports p50, p95 and p99 latency, throughput, and how long sessions took to open. This is the workload where per-query overhead (session setup, planning) dominates:
+
+```bash
+python3 bench/bench.py dashboard --levels 1,8,32
+```
+
+Each client starts its clock once all its sessions are open: opening a session takes seconds, longer when many open at once.
+
+## Results
+
+`read`, `tpch` and `dashboard` write one JSON file per run to `bench/results/<mode>-<UTC time>.json` (gitignored), or to `--out`. Each holds:
+
+| Field | Meaning |
+|---|---|
+| `mode`, `timestamp` | What ran, and when (UTC). |
+| `commit`, `dirty` | `HEAD` (or `GITHUB_SHA`), and whether the checkout had uncommitted changes. |
+| `settings` | `replicas`, `quack_cpus`, `quack_memory_limit`, `quack_mem_cap`, `client_mem`, and the CPUs Docker has. |
+| `params` | The mode's options, such as `runs` or `duration`. |
+| `results` | `tpch`: per query, `median_s`, `p95_s`, `warmup_s` and every timed run. `dashboard` and `read`: per level, query and error counts, `p50_s`, `p95_s`, `p99_s`, `per_second`; `dashboard` adds the same per query kind (`by_query`) and session open times. |
+
+The [Bench workflow](../.github/workflows/bench.yml) runs a small version nightly and on demand (TPC-H SF 0.1, dashboard at 1 and 8 sessions, on a shared runner) and uploads the JSON as the artifact `bench-<commit>`. Shared runners are noisy: compare runs against each other, not against numbers from another machine.
+
+## Stop
+
 Stop the stack and delete its volumes:
 
 ```bash
@@ -68,3 +108,4 @@ python3 bench/bench.py down
 
 - Replicas on one Docker host share its CPUs. Without a `QUACK_CPUS` quota, two replicas measure contention on one machine, not scale-out.
 - Measured numbers are not kept in the repository.
+- `tpch-load` sends from one client thread in chunks under one row group: with more threads, or larger uploads, the Quack client opens further HTTP connections that don't take `ca_cert_file`, and the upload fails TLS verification (DuckDB 2.0.1).

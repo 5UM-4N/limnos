@@ -5,6 +5,7 @@ Every session is its own client DuckDB instance holding one Quack connection.
 import argparse
 import json
 import os
+import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -61,24 +62,37 @@ def wait_until(t):
     time.sleep(max(0.0, t - time.time()))
 
 
-def read(args):
-    """Each session repeats one query from start_at until duration has passed. Returns raw timings."""
-    cons = [session() for _ in range(args.sessions)]  # connect before the clock starts
+def timed_loop(args, pick, schema=None):
+    """Each session runs pick()'s (name, sql) from start_at (or once all are open, if later) until duration has
+    passed, or until its first error.
+    Returns raw timings as (start, seconds, error, name)."""
+    def connect(_):
+        t0 = time.time()
+        con = session()
+        if schema:
+            con.execute(f"USE {schema}")
+        return con, time.time() - t0
+
+    with ThreadPoolExecutor(max_workers=16) as pool:  # connect before the clock starts
+        cons, connect_s = zip(*pool.map(connect, range(args.sessions)))
+    late_s = max(0.0, time.time() - args.start_at)  # > 0: the sessions took longer to open than bench.py allowed
+    begin = args.start_at + late_s  # so every session gets the full duration
     out, lock = [], threading.Lock()
 
     def worker(con):
-        wait_until(args.start_at)
+        wait_until(begin)
         while True:
+            name, stmt = pick()
             t0 = time.time()
             try:
-                con.execute(QUERIES[args.query]).fetchall()
+                con.execute(stmt).fetchall()
                 err = None
             except Exception as e:
                 err = first_line(e)
             t1 = time.time()
             with lock:
-                out.append((t0, t1 - t0, err))
-            if err or t1 >= args.start_at + args.duration:
+                out.append((t0, t1 - t0, err, name))
+            if err or t1 >= begin + args.duration:
                 return
 
     threads = [threading.Thread(target=worker, args=(c,)) for c in cons]
@@ -86,7 +100,98 @@ def read(args):
         t.start()
     for t in threads:
         t.join()
-    return {"queries": out}
+    return {"queries": out, "connect_s": connect_s, "late_s": late_s}
+
+
+def read(args):
+    return timed_loop(args, lambda: (args.query, QUERIES[args.query]))
+
+
+def tpch_local(path=":memory:", **config):
+    """An unlocked client DuckDB with the tpch extension (downloaded here: the Quack image doesn't carry it)."""
+    loc = duckdb.connect(path, config=config)
+    loc.execute("SET enable_progress_bar = false; INSTALL tpch; LOAD tpch")
+    return loc
+
+
+def tpch_load(args):
+    """Generate TPC-H locally, then push each table into the lake through the Quack server."""
+    # Uploads fail TLS verification once they go out on more than one HTTP connection: the others don't take
+    # ca_cert_file (DuckDB 2.0.1 quack). One thread and chunks under one row group (122880 rows) keep it to one.
+    loc = tpch_local("/tmp/tpch.duckdb", threads=1)  # on disk: SF 1 doesn't fit the client's memory cap
+    t0 = time.time()
+    loc.execute(f"CALL dbgen(sf = {args.sf})")
+    times = {"dbgen": round(time.time() - t0, 1)}
+    if CA:
+        loc.execute(f"SET ca_cert_file = {quote(CA)}")
+    loc.execute(f"ATTACH {quote(URI)} AS s (TOKEN {quote(TOKEN)})")
+    loc.execute("CREATE SCHEMA IF NOT EXISTS s.lake.tpch")
+    for (t,) in loc.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = 'tpch'").fetchall():
+        t0 = time.time()
+        rows = loc.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+        for i in range(0, max(rows, 1), CHUNK):
+            part = f"SELECT * FROM {t} WHERE rowid >= {i} AND rowid < {i + CHUNK}"
+            loc.execute(f"CREATE OR REPLACE TABLE s.lake.tpch.{t} AS {part}" if i == 0 else
+                        f"INSERT INTO s.lake.tpch.{t} {part}")
+        times[t] = round(time.time() - t0, 1)
+    # Each chunk committed its own Parquet file: merge them, so queries read files the size one load would write.
+    t0 = time.time()
+    session().execute("CALL ducklake_merge_adjacent_files('lake')")
+    times["merge"] = round(time.time() - t0, 1)
+    return times
+
+
+CHUNK = 100_000
+
+
+def tpch(args):
+    """Run the 22 TPC-H queries in order, args.runs times each after one warm-up run."""
+    queries = tpch_local().execute("SELECT query_nr, query FROM tpch_queries() ORDER BY query_nr").fetchall()
+    con = session()
+    con.execute("USE lake.tpch")
+    out = {}
+    for nr, stmt in queries:
+        times = []
+        for _ in range(args.runs + 1):
+            t0 = time.time()
+            try:
+                con.execute(stmt).fetchall()
+            except Exception as e:
+                out[nr] = {"error": first_line(e)}
+                break
+            times.append(time.time() - t0)
+        else:
+            out[nr] = {"warmup": times[0], "times": times[1:]}
+    return out
+
+
+# Short, selective queries a dashboard sends: point lookups and small group-bys over the last weeks of orders.
+# TPC-H order dates run to 1998-08-02. Keys and windows are drawn at random per query.
+DASHBOARD = {
+    "order_by_key": lambda n: f"SELECT * FROM orders WHERE o_orderkey = "
+                            f"{random.randrange(n['orders'] // 8) * 32 + random.randint(1, 8)}",  # keys 1-8 of every 32
+    "customer_by_key": lambda n: f"SELECT * FROM customer WHERE c_custkey = {random.randrange(1, n['customer'])}",
+    "customer_orders": lambda n: f"SELECT o_orderstatus, count(*), sum(o_totalprice) FROM orders "
+                                 f"WHERE o_custkey = {random.randrange(1, n['customer'])} GROUP BY o_orderstatus",
+    "recent_by_priority": lambda n: f"SELECT o_orderpriority, count(*), sum(o_totalprice) FROM orders "
+                                    f"WHERE o_orderdate >= DATE '1998-08-02' - INTERVAL {random.randrange(7, 31)} DAY "
+                                    f"GROUP BY o_orderpriority ORDER BY o_orderpriority",
+    "recent_daily": lambda n: f"SELECT o_orderdate, count(*), sum(o_totalprice) FROM orders "
+                              f"WHERE o_orderdate >= DATE '1998-08-02' - INTERVAL {random.randrange(7, 31)} DAY "
+                              f"GROUP BY o_orderdate ORDER BY o_orderdate",
+}
+
+
+def dashboard(args):
+    con = session()
+    n = dict(zip(("orders", "customer"), con.execute(
+        "SELECT (SELECT count(*) FROM lake.tpch.orders), (SELECT count(*) FROM lake.tpch.customer)").fetchone()))
+    names = sorted(DASHBOARD)
+
+    def pick():
+        name = random.choice(names)
+        return name, DASHBOARD[name](n)
+    return timed_loop(args, pick, schema="lake.tpch")
 
 
 def write(args):
@@ -150,7 +255,9 @@ def rss_mb():
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["info", "sql", "read", "write", "sessions"])
+    p.add_argument("mode", choices=["info", "sql", "read", "write", "sessions", "tpch_load", "tpch", "dashboard"])
+    p.add_argument("--sf", type=float, default=1)
+    p.add_argument("--runs", type=int, default=3)
     p.add_argument("--sql")
     p.add_argument("--query", choices=list(QUERIES), default="cpu")
     p.add_argument("--sessions", type=int, default=1)
