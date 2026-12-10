@@ -24,25 +24,42 @@ quack:
   # Extra named pools, each with its own servers and gateways, so one kind of work (dashboards,
   # say) doesn't queue behind another. Clients pick a pool with the header x-limnos-pool: <name>
   # (ADBC: adbc.flight.sql.rpc.call_header.x-limnos-pool); without it they use the default
-  # pool. memoryLimit and resources default to the ones below.
+  # pool. memoryLimit, threads and resources default to the ones below.
   pools: []
   #  - name: bi
   #    replicas: 2
   #    gatewayReplicas: 2
-  #    memoryLimit: 2GB
-  #    resources: {requests: {cpu: "1", memory: 3Gi}, limits: {memory: 4Gi}}
+  #    resources: {requests: {cpu: "1", memory: 3Gi}, limits: {cpu: "2", memory: 4Gi}}
   image:
     repository: ghcr.io/naaico-tech/limnos-quack
     tag: "0.1.0"
     pullPolicy: IfNotPresent
-  # DuckDB memory_limit. Keep it well under the container memory limit.
-  memoryLimit: 256MB
+  # DuckDB memory_limit. Empty: 75% of resources.limits.memory. Set it to override; keep it well
+  # under the container memory limit. A pool's own memoryLimit, then its own resources, win over this.
+  memoryLimit: ""
+  # DuckDB threads. Empty: resources.limits.cpu rounded down, at least 1. Without a CPU limit (as
+  # below) it is left to DuckDB, which runs a thread per node core, so a pod can use idle cores. A
+  # pool's own threads, then its own resources, win over this.
+  threads: ""
   resources:
     requests:
       cpu: 250m
       memory: 512Mi
     limits:
       memory: 1Gi
+  # In-memory caches. The external file cache (data of the files read, within memoryLimit) is on.
+  # The S3 metadata and Parquet footer caches are off until a benchmark shows they help.
+  caches:
+    httpMetadata: false
+    parquetMetadata: false
+    externalFile: true
+  # Statements bigger than memoryLimit spill to an emptyDir of at most this size (node disk, or
+  # memory with medium: Memory, where it counts against the memory limit: the chart then refuses a
+  # sizeLimit that, with memoryLimit, exceeds resources.limits.memory). DuckDB stops spilling
+  # at 90% of it, so a statement fails before the pod would be evicted.
+  spill:
+    sizeLimit: 10Gi
+    medium: ""
   tls:
     # The Quack servers serve TLS; the gateway trusts their CA. Leave empty to generate a private
     # CA and certificate on first install (kept on upgrade). Or name a Secret holding ca.crt,
