@@ -52,6 +52,9 @@ func newStatementLog(pg *sql.DB) *statementLog {
 // (-1 if it didn't run) or failed with err. Refusals are the codes the refusal metric counts.
 // It never blocks: with the buffer full, the entry is dropped.
 func (l *statementLog) record(ctx context.Context, q string, start time.Time, rows int64, err error) {
+	if rows >= 0 { // it ran: refusals and failures before running would skew the timings
+		stats.stage("statement", time.Since(start))
+	}
 	p := caller(ctx)
 	if l == nil || p == nil {
 		return

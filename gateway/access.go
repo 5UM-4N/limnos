@@ -320,9 +320,11 @@ func allow(ctx context.Context, conn *sql.Conn, q string) (*sql.Conn, func(), er
 		return conn, func() {}, nil
 	}
 	var plan string
+	t := time.Now()
 	if err := conn.QueryRowContext(ctx, "SELECT json_serialize_plan("+quote(q)+")::VARCHAR").Scan(&plan); err != nil {
 		return nil, nil, err
 	}
+	stats.stage("check", time.Since(t))
 	reads, writes, catalog, err := tablesIn([]byte(plan))
 	if err != nil {
 		return nil, nil, err

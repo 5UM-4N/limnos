@@ -201,8 +201,10 @@ func (s *server) connect(ctx context.Context, first string, pin bool) (*slot, *s
 		if err != nil {
 			return nil, nil, err
 		}
+		t := time.Now()
 		conn, err := sl.connect(ctx, first)
 		if err == nil {
+			stats.stage("session", time.Since(t))
 			return sl, conn, nil
 		}
 		if status.Code(err) == codes.Unavailable {
@@ -268,6 +270,7 @@ func (s *server) DoGetStatement(ctx context.Context, t flightsql.StatementQueryT
 				}
 				defer rdr.Release()
 				schema <- rdr.Schema()
+				stats.stage("first_result", time.Since(start))
 				started = true
 				for rdr.Next() {
 					rec := rdr.RecordBatch()
