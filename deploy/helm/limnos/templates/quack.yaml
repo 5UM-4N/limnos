@@ -55,6 +55,8 @@ spec:
             {{- include "limnos.lakeEnv" . | nindent 12 }}
             - name: QUACK_TOKEN
               {{- include "limnos.secretEnv" (list . "quack-token") | nindent 14 }}
+            - name: CONNECTOR_KEY
+              {{- include "limnos.secretEnv" (list . "connector-key") | nindent 14 }}
             - name: MEMORY_LIMIT
               value: {{ $pool.memoryLimit | default .Values.quack.memoryLimit | quote }}
             - name: QUACK_LISTEN

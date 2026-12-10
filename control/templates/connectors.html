@@ -9,9 +9,10 @@
 {%- endmacro %}
 {% block main %}
 <h1>Connectors</h1>
-<p class="muted">A connector names a database or bucket outside the lake. Each will be mounted as a catalog of the
-same name: a <strong>source</strong> read-only, a <strong>destination</strong> writable by service accounts only.
-Nothing mounts them yet; that comes in a later release.</p>
+<p class="muted">A connector names a database or bucket outside the lake. A PostgreSQL <strong>source</strong> is
+mounted read-only on every Quack server as a catalog of the same name, so a role you let read it (on the
+<a href="/roles">Roles</a> page) can query it, join it with lake tables or copy it into the lake, through the gateway. The Quack servers mount
+connectors when they start: restart them after adding or changing a connector, or a table in it. Other types, and destinations, are kept here but not mounted yet.</p>
 {% if not key_set %}
 <p class="error">CONNECTOR_KEY isn't set on the control plane, so connectors can be saved only without passwords or keys.</p>
 {% endif %}
@@ -34,7 +35,7 @@ Nothing mounts them yet; that comes in a later release.</p>
     <legend>Edit {{ editing.name }} ({{ types[editing.type].label }})</legend>
     {% else %}
     <legend>Add a connector</legend>
-    <label>Name <input type="text" name="name" required pattern="[a-z_][a-z0-9_]{0,62}" placeholder="shop_mysql"></label>
+    <label>Name <input type="text" name="name" required pattern="[a-z][a-z0-9_]{0,62}" placeholder="shop_mysql"></label>
     <label>Type <select name="type" id="ctype">{% for key, t in types.items() %}<option value="{{ key }}">{{ t.label }}</option>{% endfor %}</select></label>
     {% endif %}
     <label>Role <select name="role">

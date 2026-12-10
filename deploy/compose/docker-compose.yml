@@ -100,6 +100,7 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY}
       LAKE_BUCKET: ${LAKE_BUCKET}
       QUACK_TOKEN: ${QUACK_TOKEN:?run make init to create deploy/compose/.env}
+      CONNECTOR_KEY: ${CONNECTOR_KEY:-}  # to read the passwords of the connectors it mounts
       MEMORY_LIMIT: ${QUACK_MEMORY_LIMIT:-256MB}
     volumes:
       - tls:/tls:ro

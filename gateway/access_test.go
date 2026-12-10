@@ -278,6 +278,11 @@ func TestTablesInFailsClosed(t *testing.T) {
 		{"no statement", ok(""), codes.InvalidArgument, 0},
 		{"two statements", `{"error":false,"plans":[{"type":"LOGICAL_DUMMY_SCAN"},{"type":"LOGICAL_DUMMY_SCAN"}]}`, codes.InvalidArgument, 0},
 		{"a planning error it can't classify", `{"error":true,"error_type":"not implemented","error_message":"PostgresScanSerialize"}`, codes.PermissionDenied, 0},
+		{"a pushed-down connector read", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},"parameters":[{"value":"pos__pg"},{"value":"SELECT 1"}],"named_parameters":[{"key":"modifies_database","value":{"value":false}}]}`), codes.OK, 1},
+		{"a pushed-down write", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},"parameters":[{"value":"pos__pg"},{"value":"DELETE"}],"named_parameters":[{"key":"modifies_database","value":{"value":true}}]}`), codes.PermissionDenied, 0},
+		{"postgres_query on DuckLake's catalog database", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},"parameters":[{"value":"__ducklake_metadata_lake"},{"value":"SELECT 1"}]}`), codes.PermissionDenied, 0},
+		{"postgres_query on a catalog that isn't a connector's", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]},"parameters":[{"value":"pos"},{"value":"SELECT 1"}]}`), codes.PermissionDenied, 0},
+		{"postgres_query without a catalog", ok(`{"type":"LOGICAL_GET","qname":{"path":["system","main","postgres_query"]}}`), codes.PermissionDenied, 0},
 		{"a lockdown refusal", `{"error":true,"error_type":"permission","error_message":"file system operations are disabled"}`, codes.PermissionDenied, 0},
 		{"a syntax error", `{"error":true,"error_type":"parser","error_message":"syntax error"}`, codes.InvalidArgument, 0},
 		{"not JSON", `garbage`, codes.Internal, 0},
@@ -291,7 +296,7 @@ func TestTablesInFailsClosed(t *testing.T) {
 }
 
 func TestMay(t *testing.T) {
-	p := &principal{grants: []grant{{schema: "Sales"}, {schema: "crm", table: "regions", write: true}}}
+	p := &principal{grants: []grant{{schema: "Sales"}, {schema: "crm", table: "regions", write: true}}, sources: []string{"pos"}}
 	cases := []struct {
 		path  []string
 		write bool
@@ -307,6 +312,10 @@ func TestMay(t *testing.T) {
 		{[]string{"memory", "sales", "orders"}, false, false},
 		{[]string{"sales", "orders"}, false, false},
 		{[]string{"lake", "sales", "orders", "x"}, false, false},
+		{[]string{"POS"}, false, true},
+		{[]string{"pos"}, true, false},
+		{[]string{"erp"}, false, false},
+		{[]string{"lake"}, false, false},
 	}
 	for _, c := range cases {
 		if got := p.may(c.path, c.write); got != c.want {

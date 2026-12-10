@@ -1,4 +1,7 @@
 """Quack server: attach the lake, require a token, start serving, then lock the configuration."""
+import base64
+import hashlib
+import json
 import os
 import signal
 import time
@@ -14,6 +17,61 @@ def q(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def conninfo_value(value: str) -> str:
+    """Quote a value for a libpq connection string."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def mount_connectors():
+    """Mount each enabled PostgreSQL source connector as a catalog of its name, holding a view per table its login
+    sees. PostgreSQL itself is attached read-only as <name>__pg, and each view reads it through postgres_query:
+    the PostgreSQL scanner's plans can't be serialized, so the gateway couldn't check them against grants, while
+    postgres_query plans name the catalog they read. Only here, at start: the configuration is locked below, so a
+    connector or table added later needs the Quack servers restarted. Other connector types and destinations
+    aren't mounted yet. A connector that can't be reached is skipped."""
+    con.execute(f"ATTACH {q(env['PG_DSN'])} AS limnos_control (TYPE postgres, READ_ONLY)")
+    try:
+        rows = con.execute(
+            "SELECT * FROM postgres_query('limnos_control', 'SELECT name, options::text, convert_from(secret, ''UTF8'') "
+            "FROM control.connectors WHERE enabled AND type = ''postgres'' AND role = ''source'' ORDER BY name')").fetchall()
+    except duckdb.Error:
+        rows = []  # no control plane has created its tables yet
+    finally:
+        con.execute("DETACH limnos_control")
+    key = env.get("CONNECTOR_KEY", "")
+    box = None
+    if key:
+        from cryptography.fernet import Fernet
+        box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(key.encode()).digest()))  # as the control plane keys it
+    for name, options, sealed in rows:
+        try:
+            o = json.loads(options)
+            secret = json.loads(box.decrypt(sealed.encode())) if sealed and box else {}
+            parts = {"host": o["host"], "port": o["port"], "dbname": o["database"], "user": o["user"],
+                     "password": secret.get("password", "")}
+            info = " ".join(f"{k}={conninfo_value(v)}" for k, v in parts.items() if v)
+            schema = f", SCHEMA {q(o['schema'])}" if o.get("schema") else ""
+            raw = name + "__pg"
+            con.execute(f"ATTACH {q(info)} AS {ident(raw)} (TYPE postgres, READ_ONLY{schema})")
+            tables = con.execute("SELECT * FROM (SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ? "
+                                 "UNION SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = ?) "
+                                 "WHERE schema_name NOT IN ('information_schema', 'pg_catalog') ORDER BY 1, 2",
+                                 [raw, raw]).fetchall()
+            con.execute(f"ATTACH ':memory:' AS {ident(name)}")
+            for sch, table in tables:
+                con.execute(f"CREATE SCHEMA IF NOT EXISTS {ident(name)}.{ident(sch)}")
+                pg_sql = f"SELECT * FROM {ident(sch)}.{ident(table)}"
+                con.execute(f"CREATE VIEW {ident(name)}.{ident(sch)}.{ident(table)} AS "
+                            f"SELECT * FROM postgres_query({q(raw)}, {q(pg_sql)})")
+            print(f"connector {name} mounted: {len(tables)} tables", flush=True)
+        except Exception as e:  # the message names the host, never the password
+            print(f"connector {name} not mounted: {type(e).__name__}: {str(e).splitlines()[0]}", flush=True)
+
+
 con = duckdb.connect()
 con.execute(f"SET memory_limit = {q(env.get('MEMORY_LIMIT', '1GB'))}")
 con.execute("SET temp_directory = '/tmp/spill'")
@@ -24,6 +82,7 @@ con.execute(
     f"ENDPOINT {q(env['S3_ENDPOINT'])}, URL_STYLE 'path', USE_SSL false, REGION 'us-east-1')"
 )
 con.execute(f"ATTACH {q('ducklake:postgres:' + env['PG_DSN'])} AS lake (DATA_PATH {q(f's3://{bucket}/data/')})")
+mount_connectors()
 
 # Only clients holding the service token may connect.
 con.execute("CREATE TABLE tokens (t VARCHAR)")
