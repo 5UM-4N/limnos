@@ -6,7 +6,7 @@ Measured on 2026-12-10, at commit `9552e34`, to decide which Phase 2 and Phase 3
 
 1. **For a short read, the gateway's checked-read protocol costs about as much as the query.** A checked point lookup takes about 58 ms through the Quack connection. About 25 ms of that (43 %) is session setup (BEGIN 4 ms, COMMIT 7–9 ms) and the grant-check `json_serialize_plan` (14 ms, a second full bind). The query itself takes 33 ms. The floor is set by Quack round trips (`SELECT 1` takes 4–5 ms), not by PostgreSQL: the whole statement costs 7–8 catalog queries and 2–3 ms of PostgreSQL time, and the grant-check plan adds none, because it runs in the same transaction and DuckLake snapshot as the query. CONNECT and DISCONNECT are local (0.2 ms each), so a checked read makes four server round trips, not six. **Phase 2 should first cut round trips and the second bind**: fold BEGIN into the next statement, cache the grant decision per login, statement text and snapshot, or check the plan the query itself is bound with. Faster catalog lookups would gain little.
 2. **Repeated reads already skip S3, as long as the table fits in `memory_limit`.** DuckDB's external file cache (on by default) served every repeated run with 0 GETs and 0 HEADs, and its contents are shared by every session on the server. A cold heavy run made 329 GETs for 351 MiB and took 7.1 s, against 2.1–3.5 s warm. But the cache lives in the buffer pool. At the shipped default `memory_limit` of 256MB (Compose and Helm), the same 375 MB table was read from S3 again on **every** run (276–341 GETs, 284–355 MiB per run). After the heavy query, even the short query had to fetch from S3 again. **Size `memory_limit` to the hot data, or evaluate `external_file_cache_spill`, before building a Parquet metadata or file cache.** The cold penalty measured here is small only because the S3 server is a local container.
-3. **`threads` matches the CPU quota in Compose, but Helm sets no quota.** DuckDB reads the cgroup's `cpu.max` and rounds up: `QUACK_CPUS=3` gives 3 threads, 1.5 gives 2, 2.5 gives 3, and no quota gives every core (8). The Helm chart requests 250m CPU and sets no CPU limit, so each Quack pod starts one thread per node core while being guaranteed a quarter of one. The heavy query is CPU-bound (CPU time 2.6–3× wall time at 3 threads), and gateway overhead is under 3 % of it. So for heavy queries, matching `threads` to the CPUs a pod really gets matters far more than any gateway work. Set `threads` from the CPU request, or set a CPU limit.
+3. **`threads` matches the CPU quota in Compose. Helm sets no quota, and whether that hurts is not yet measured.** Measured: DuckDB reads the cgroup's `cpu.max` and rounds up, so `QUACK_CPUS=3` gives 3 threads, 1.5 gives 2 and 2.5 gives 3. With no quota it uses every core (8 here). The Helm chart requests 250m CPU and sets no CPU limit, so each Quack pod should start one thread per node core (this was read from the chart, not run). That is not harmful by itself: with no limit, a pod can burst onto idle cores, and the heavy query does use its cores (warm CPU time was 2.6–2.7× wall time at 3 threads), so a single thread would be wrong too. Whether more threads than requested CPUs hurt depends on how contended the node is. **Measure heavy queries on a contended node with and without a CPU limit, or set an explicit CPU limit so `threads` follows it.** For the heavy query, gateway overhead is under 3 % (90 ms of 3.7 s), so CPU sizing is what moves its latency.
 
 ## Setup
 
@@ -16,7 +16,7 @@ Measured on 2026-12-10, at commit `9552e34`, to decide which Phase 2 and Phase 3
 | Stack | `bench/bench.py up --replicas 1` with `COMPOSE_PROJECT_NAME=limnos-profile`, `QUACK_CPUS=3`, `QUACK_MEMORY_LIMIT=768MB`, `QUACK_MEM_CAP=1g`. DuckDB v2.0.1 on the Quack server and in the clients, PostgreSQL 17.12, RustFS for S3, all on one Docker network |
 | Data | `bench/bench.py load --rows 20000000`: `lake.main.bench_events`, 20 M rows in **one** 375 MB Parquet file |
 | Client | A container from the Quack image, connected over TLS to the replica the way the gateway is (`SET GLOBAL ca_cert_file`, `ATTACH ... (TOKEN ...)`, then CONNECT per statement) |
-| Noise | The Docker VM ran 37 containers from other projects, including another bench stack. Their load came in bursts, so warm heavy-query times varied about 2× between runs. Every number below is from two full runs (run 2 is the quieter one), medians over the warm runs |
+| Noise | The Docker VM ran 37 containers from other projects, including another bench stack. Their load came in bursts, so warm heavy-query times varied about 2× between runs. Every number below is from two full runs (run 2 is the quieter one), medians over the warm runs. Because of this, the doc is a profile of where the time goes, not a performance baseline. The baseline comes from the benchmark suite in #20, run on master |
 
 Queries:
 
@@ -34,10 +34,10 @@ Stages of one checked (non-admin) read, as `gateway/main.go` `session` and `gate
 |---|---|---|
 | Session setup: CONNECT, BEGIN TRANSACTION, COMMIT, DISCONNECT | 11.0 [13.7] | 0.15 + 3.96 + 6.58 + 0.23 [0.22 + 4.21 + 9.01 + 0.23] |
 | Grant-check plan: `json_serialize_plan`, 3.9 KB of JSON back | 14.2 [14.5] | timed round trip |
-| Execution plan: bind and optimize, inside the query | ~10 | grant-check plan minus one round trip. The unlocked instance's warm planner + optimizer was 15–32 ms |
-| Scan and execute | ~19 | query (33.1 [43.9]) minus planning minus one round trip. The server's EXPLAIN ANALYZE total, warm, was 28–32 ms [57–64] including planning |
+| Execution plan: bind and optimize, inside the query | ~10–32 | about 10 derived (grant-check plan minus one round trip). 15–32 on the unlocked instance (warm planner + optimizer, on a noisier host) |
+| Scan and execute | ~14–19 | query (33.1 [43.9]) minus one round trip, minus 10–15 of planning. The server's EXPLAIN ANALYZE total, warm, was 28–32 ms [57–64] including planning, which leaves no room for the top of the unlocked range (32 ms of planning) on the server |
 | Result transfer (1 row) and round trip | ~4 | `SELECT 1` on the same connection: 4.0 [5.0] |
-| **Total checked read** | **58.3 [71.9]** | gateway overhead (setup + grant check) is 43 % [39 %] |
+| **Total checked read** | **58.3 [72.1]** | gateway overhead (setup + grant check) is 43 % [39 %] |
 
 ### heavy
 
@@ -46,7 +46,7 @@ Stages of one checked (non-admin) read, as `gateway/main.go` `session` and `gate
 | Session setup | 38.2 [24.4] | 0.72 + 5.75 + 31.07 + 0.63. COMMIT after the heavy query took 20–38 ms, against 7–9 ms after the short one |
 | Grant-check plan: 7.2 KB of JSON | 51.9 [29.8] | timed round trip |
 | Execution plan | ~40 | unlocked instance, warm minimum: planner 15 + optimizer 26 (noisy, up to 450 + 55) |
-| Scan and aggregate | ~3,550 [~6,750] | query (3,647 [6,823]) minus planning and one round trip. The server's EXPLAIN ANALYZE, warm: 2,130–3,510 [5,660–10,020] |
+| Scan and aggregate | ~3,596 [~6,777] | query (3,647 [6,823]) minus planning and one round trip. The server's EXPLAIN ANALYZE, warm: 2,130–3,510 [5,660–10,020] |
 | Result transfer (10 rows) and round trip | ~11 [6] | `SELECT 1` on the same connection |
 | **Total checked read** | **3,737 [6,877]** | gateway overhead is 2.4 % [0.8 %] |
 | Cold first run (the server's first read of the file) | 7,050 [9,260] on the server | 329 GETs, 351 MiB from S3 |
