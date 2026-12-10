@@ -540,7 +540,8 @@ check("the users page lists invites and their state",
 print("Viewer:")
 viewer = Browser()
 viewer.sign_in(f"viewer-{SUFFIX}", viewer_pw)
-for path in ("/", "/workers", "/projects", "/runs", f"/runs/{runs['broken']}", "/lake", "/lake/smoke_control/raw_orders"):
+for path in ("/", "/workers", "/projects", "/runs", f"/runs/{runs['broken']}", "/lake", "/lake/smoke_control/raw_orders",
+             "/catalog"):
     status, _ = viewer.get(path)
     check(f"the viewer can read {path}", status == 200, status)
 attempts = [
@@ -604,6 +605,47 @@ check("the connector is listed with its options", listed.get(pg_name, {}).get("o
       listed.get(pg_name))
 check("its password is stored but never shown", listed.get(pg_name, {}).get("has_secret") is True
       and pg_password not in json.dumps(body), listed.get(pg_name))
+check("it mounts every table its login reads until some are picked", listed.get(pg_name, {}).get("tables", 0) is None,
+      listed.get(pg_name))
+status, body = admin.get(f"/connectors/{cid}/tables")
+check("browsing a source that can't be reached says why", status == 200 and body.get("error") and body["tables"] == [], body)
+for label, form in (("a table that isn't [schema, table]", {"mode": "picked", "table": ['["public"]']}),
+                    ("a table that isn't JSON", {"mode": "picked", "table": ["public.orders"]}),
+                    ("a name too long for PostgreSQL", {"mode": "picked", "table": [json.dumps(["public", "x" * 64])]})):
+    status, body = admin.post(f"/connectors/{cid}/tables", **form)
+    check(f"picking {label} is refused", status == 400, body)
+status, body = admin.post(f"/connectors/{cid}/tables", mode="picked",
+                          table=['["public","orders"]', '["public","orders"]', '["hr","pay"]'])
+check("picking tables is saved", status == 200, body)
+_, body = admin.get("/connectors")
+check("each once", {c["name"]: c for c in body["connectors"]}[pg_name]["tables"] == [["hr", "pay"], ["public", "orders"]],
+      {c["name"]: c for c in body["connectors"]}[pg_name])
+status, _ = viewer.get(f"/connectors/{cid}/tables")
+check("the viewer cannot browse a source", status == 403, status)
+status, body = viewer.post(f"/connectors/{cid}/tables", mode="all")
+check("or pick its tables", status == 403, body)
+_, body = admin.get("/catalog")
+mine = {c["name"]: c for c in body["sources"]}.get(pg_name, {})
+check("the catalog shows a connector manager the source, its tables and the last browse",
+      mine.get("readable") is True and mine.get("check_error") and mine.get("picked") is True, mine)
+status, body = viewer.get("/catalog")
+theirs = {c["name"]: c for c in body.get("sources", [])}.get(pg_name, {})
+check("the viewer finds the source in the catalog, with the roles that read it but no tables",
+      status == 200 and theirs.get("readable") is False and theirs.get("tables") == [] and theirs.get("roles") == [], theirs)
+check("and nothing of where or as whom it connects", "db.example.internal" not in json.dumps(body)
+      and '"reader"' not in json.dumps(theirs) and "check_error" not in theirs, theirs)
+if os.environ.get("GATEWAY_PG_DSN"):  # Compose: a real login to browse with
+    from psycopg.conninfo import conninfo_to_dict
+    gw = conninfo_to_dict(os.environ["GATEWAY_PG_DSN"])
+    status, body = admin.post("/connectors", name=f"smoke_real_{SUFFIX}", type="postgres", role="source",
+                              **{"postgres.host": gw["host"], "postgres.database": gw["dbname"],
+                                 "postgres.user": gw["user"], "postgres.password": gw["password"]})
+    real = body.get("id")
+    status, body = admin.get(f"/connectors/{real}/tables")
+    check("browsing with a real login lists only tables it may read whole: none for the gateway's",
+          status == 200 and body.get("error") is None and body.get("tables") == [], body)
+    check("and never shows its password", gw["password"] not in json.dumps(body))
+    admin.post(f"/connectors/{real}/delete")
 status, body = admin.post(f"/connectors/{cid}", role="destination", enabled="false",
                           **{"postgres.host": "db2.example.internal", "postgres.database": "serving",
                              "postgres.user": "writer", "postgres.password": ""})
@@ -622,7 +664,8 @@ check("and gone", pg_name not in {c["name"] for c in body["connectors"]})
 _, body = admin.get("/audit")
 mine = [(e["action"], e["target"]) for e in body["entries"] if e["target"] == pg_name]
 check("adding, editing and deleting it are logged",
-      {("connector.create", pg_name), ("connector.update", pg_name), ("connector.delete", pg_name)} <= set(mine), mine)
+      {("connector.create", pg_name), ("connector.tables", pg_name), ("connector.update", pg_name),
+       ("connector.delete", pg_name)} <= set(mine), mine)
 check("the audit log never holds the password", pg_password not in json.dumps(body))
 
 print("Audit log:")
@@ -1025,6 +1068,8 @@ if GATEWAY_PG_DSN:
             "permission denied")
     refused("or read connectors and their secrets", lambda: as_gateway("SELECT name, secret FROM control.connectors"),
             "permission denied")
+    works("but reads which connectors are enabled and the tables picked in each", lambda: as_gateway(
+        "SELECT name, role, enabled, tables FROM control.connectors"))
     refused("or change tokens beyond their last use", lambda: as_gateway("UPDATE control.api_tokens SET name = 'x'"),
             "permission denied")
     refused("or delete from the statement log", lambda: as_gateway("DELETE FROM control.statement_log"),

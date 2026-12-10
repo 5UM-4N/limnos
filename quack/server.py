@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import time
+from datetime import datetime, timezone
 
 import duckdb
 
@@ -26,50 +27,117 @@ def ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
-def mount_connectors():
-    """Mount each enabled PostgreSQL source connector as a catalog of its name, holding a view per table its login
-    sees. PostgreSQL itself is attached read-only as <name>__pg, and each view reads it through postgres_query:
-    the PostgreSQL scanner's plans can't be serialized, so the gateway couldn't check them against grants, while
-    postgres_query plans name the catalog they read. Only here, at start: the configuration is locked below, so a
-    connector or table added later needs the Quack servers restarted. Other connector types and destinations
-    aren't mounted yet. A connector that can't be reached is skipped."""
-    con.execute(f"ATTACH {q(env['PG_DSN'])} AS limnos_control (TYPE postgres, READ_ONLY)")
+# The tables and views a login may read, as the control plane's Browse lists them (control/app.py BROWSE).
+LIST_TABLES = ("SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+               "WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition "
+               "AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%' "
+               "AND has_table_privilege(c.oid, 'SELECT')")
+unattached = {}  # connector name -> why attaching it failed at start
+mounted = {}  # connector name -> {"fp": what it was attached with, "raw": its __pg catalog, "views": {(schema, table)}}
+
+
+def read_connectors():
+    """Every PostgreSQL source connector, read through ctl: a second DuckDB instance in this process, never
+    served and never locked, so the served one needn't keep the control database attached."""
+    ctl.execute(f"ATTACH {q(env['PG_DSN'])} AS limnos_control (TYPE postgres, READ_ONLY)")
     try:
-        rows = con.execute(
-            "SELECT * FROM postgres_query('limnos_control', 'SELECT name, options::text, convert_from(secret, ''UTF8'') "
-            "FROM control.connectors WHERE enabled AND type = ''postgres'' AND role = ''source'' ORDER BY name')").fetchall()
+        return ctl.execute(
+            "SELECT * FROM postgres_query('limnos_control', 'SELECT name, enabled, options::text, "
+            "convert_from(secret, ''UTF8''), tables::text FROM control.connectors "
+            "WHERE type = ''postgres'' AND role = ''source'' ORDER BY name')").fetchall()
     except duckdb.Error:
-        rows = []  # no control plane has created its tables yet
+        return []  # no control plane has created its tables yet
     finally:
-        con.execute("DETACH limnos_control")
-    key = env.get("CONNECTOR_KEY", "")
-    box = None
-    if key:
-        from cryptography.fernet import Fernet
-        box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(key.encode()).digest()))  # as the control plane keys it
-    for name, options, sealed in rows:
+        ctl.execute("DETACH limnos_control")
+
+
+def note(name, state, error=None):
+    cur.execute("INSERT OR REPLACE INTO connector_mounts VALUES (?, ?, ?, ?, now(), ?)",
+                [name, state, len(mounted[name]["views"]) if name in mounted else 0,
+                 mounted[name].get("at") if name in mounted else None, error])
+
+
+def sync(name, picked, schema):
+    """Make the catalog <name> hold a view per table its login reads now, or per picked table among those, in one
+    transaction. Views can be made and dropped while serving, which is what lets a refresh run without a restart."""
+    m = mounted[name]
+    pg_sql = LIST_TABLES + (f" AND n.nspname = {q(schema)}" if schema else "")
+    listed = set(cur.execute(f"SELECT * FROM postgres_query({q(m['raw'])}, {q(pg_sql)})").fetchall())
+    want = listed if picked is None else listed & {tuple(t) for t in picked}
+    if want == m["views"]:
+        return
+    cur.execute("BEGIN")
+    try:
+        for sch, table in m["views"] - want:
+            cur.execute(f"DROP VIEW IF EXISTS {ident(name)}.{ident(sch)}.{ident(table)}")
+        for sch, table in sorted(want - m["views"]):
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {ident(name)}.{ident(sch)}")
+            pg_sql = f"SELECT * FROM {ident(sch)}.{ident(table)}"  # the gateway knows this form (oneTable)
+            cur.execute(f"CREATE VIEW {ident(name)}.{ident(sch)}.{ident(table)} AS "
+                        f"SELECT * FROM postgres_query({q(m['raw'])}, {q(pg_sql)})")
+        cur.execute("COMMIT")
+    except Exception:
+        cur.execute("ROLLBACK")
+        raise
+    m["views"], m["at"] = want, datetime.now(timezone.utc)
+    print(f"connector {name} mounted: {len(want)} tables", flush=True)
+
+
+def refresh(starting=False):
+    """Mount or refresh each enabled PostgreSQL source connector as a catalog of its name, holding a view per table
+    its login reads (or per table picked in the panel). PostgreSQL itself is attached read-only as <name>__pg, and
+    each view reads it through postgres_query: the PostgreSQL scanner's plans can't be serialized, so the gateway
+    couldn't check them against grants, while postgres_query plans name the catalog and table they read.
+    Attaching is refused once the configuration is locked, so a connector added later, or one whose connection
+    changed, waits for a restart ("restart needed"); its tables, picked or new in PostgreSQL, refresh here every
+    CONNECTOR_REFRESH_SECONDS. A disabled connector's views are dropped. Other connector types aren't mounted yet."""
+    try:
+        rows = read_connectors()
+    except Exception as e:
+        print(f"connectors not read: {type(e).__name__}: {str(e).splitlines()[0]}", flush=True)
+        return
+    seen = set()
+    for name, enabled, options, sealed, tables in rows:
+        seen.add(name)
         try:
+            if not enabled:
+                if name in mounted:
+                    sync(name, [], None)
+                note(name, "disabled")
+                continue
             o = json.loads(options)
             secret = json.loads(box.decrypt(sealed.encode())) if sealed and box else {}
             parts = {"host": o["host"], "port": o["port"], "dbname": o["database"], "user": o["user"],
                      "password": secret.get("password", "")}
-            info = " ".join(f"{k}={conninfo_value(v)}" for k, v in parts.items() if v)
-            schema = f", SCHEMA {q(o['schema'])}" if o.get("schema") else ""
-            raw = name + "__pg"
-            con.execute(f"ATTACH {q(info)} AS {ident(raw)} (TYPE postgres, READ_ONLY{schema})")
-            tables = con.execute("SELECT * FROM (SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = ? "
-                                 "UNION SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = ?) "
-                                 "WHERE schema_name NOT IN ('information_schema', 'pg_catalog') ORDER BY 1, 2",
-                                 [raw, raw]).fetchall()
-            con.execute(f"ATTACH ':memory:' AS {ident(name)}")
-            for sch, table in tables:
-                con.execute(f"CREATE SCHEMA IF NOT EXISTS {ident(name)}.{ident(sch)}")
-                pg_sql = f"SELECT * FROM {ident(sch)}.{ident(table)}"
-                con.execute(f"CREATE VIEW {ident(name)}.{ident(sch)}.{ident(table)} AS "
-                            f"SELECT * FROM postgres_query({q(raw)}, {q(pg_sql)})")
-            print(f"connector {name} mounted: {len(tables)} tables", flush=True)
+            fp = hashlib.sha256(json.dumps([parts, o.get("schema")]).encode()).hexdigest()
+            if name not in mounted:
+                if not starting:
+                    note(name, "restart needed", f"attaching it failed at start: {unattached[name]}"
+                         if name in unattached else "added or enabled after this Quack server started")
+                    continue
+                info = " ".join(f"{k}={conninfo_value(v)}" for k, v in parts.items() if v)
+                schema = f", SCHEMA {q(o['schema'])}" if o.get("schema") else ""
+                raw = name + "__pg"
+                con.execute(f"ATTACH {q(info)} AS {ident(raw)} (TYPE postgres, READ_ONLY{schema})")
+                con.execute(f"ATTACH ':memory:' AS {ident(name)}")
+                mounted[name] = {"fp": fp, "raw": raw, "views": set(), "at": datetime.now(timezone.utc)}
+            sync(name, json.loads(tables) if tables else None, o.get("schema"))
+            if mounted[name]["fp"] != fp:
+                note(name, "restart needed", "its connection changed: it still reads with the old one")
+            else:
+                note(name, "mounted")
         except Exception as e:  # the message names the host, never the password
-            print(f"connector {name} not mounted: {type(e).__name__}: {str(e).splitlines()[0]}", flush=True)
+            error = f"{type(e).__name__}: {str(e).splitlines()[0]}"
+            print(f"connector {name} not mounted: {error}", flush=True)
+            if starting and name not in mounted:
+                unattached[name] = error
+            note(name, "error", error)
+    for name in [n for n in mounted if n not in seen]:  # deleted: drop its views, keep the attachment
+        try:
+            sync(name, [], None)
+        except Exception as e:
+            print(f"connector {name} not unmounted: {type(e).__name__}: {e}", flush=True)
+    cur.execute("DELETE FROM connector_mounts WHERE name NOT IN (SELECT unnest(?::VARCHAR[]))", [sorted(seen)])
 
 
 con = duckdb.connect()
@@ -82,7 +150,19 @@ con.execute(
     f"ENDPOINT {q(env['S3_ENDPOINT'])}, URL_STYLE 'path', USE_SSL false, REGION 'us-east-1')"
 )
 con.execute(f"ATTACH {q('ducklake:postgres:' + env['PG_DSN'])} AS lake (DATA_PATH {q(f's3://{bucket}/data/')})")
-mount_connectors()
+
+cur = con.cursor()  # this thread's own connection, for refreshes while Quack serves on others
+ctl = duckdb.connect()
+ctl.execute("LOAD postgres")
+key = env.get("CONNECTOR_KEY", "")
+box = None
+if key:
+    from cryptography.fernet import Fernet
+    box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(key.encode()).digest()))  # as the control plane keys it
+# Each connector's state, for the admin panel's Catalog page.
+con.execute("CREATE TABLE connector_mounts (name VARCHAR PRIMARY KEY, state VARCHAR, tables INTEGER, "
+            "mounted_at TIMESTAMPTZ, checked_at TIMESTAMPTZ, error VARCHAR)")
+refresh(starting=True)
 
 # Only clients holding the service token may connect.
 con.execute("CREATE TABLE tokens (t VARCHAR)")
@@ -117,5 +197,7 @@ print("quack server ready", flush=True)
 # SIGKILL after the grace period (30 s on Kubernetes). Exit at once instead: statements running here
 # fail either way, and the gateways send new ones to their other servers meanwhile.
 signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+every = int(env.get("CONNECTOR_REFRESH_SECONDS", "30"))
 while True:
-    time.sleep(3600)
+    time.sleep(every)
+    refresh()

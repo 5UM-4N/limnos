@@ -25,7 +25,7 @@
   {{ brand() }}
   <nav aria-label="Main">
     {% for group, links in [
-         ('Data', [('/', 'Overview', true), ('/workers', 'Workers', true), ('/projects', 'Projects', true), ('/runs', 'Runs', true), ('/lake', 'Lake', true),
+         ('Data', [('/', 'Overview', true), ('/workers', 'Workers', true), ('/projects', 'Projects', true), ('/runs', 'Runs', true), ('/lake', 'Lake', true), ('/catalog', 'Catalog', true),
                    ('/queries', 'Queries', 'sql.run' in me.perms)]),
          ('Access', [('/connect', 'Connect', 'sql.run' in me.perms), ('/tokens', 'SQL tokens', 'sql.run' in me.perms or 'users.manage' in me.perms),
                      ('/users', 'Users', 'users.manage' in me.perms), ('/roles', 'Roles', 'users.manage' in me.perms)]),

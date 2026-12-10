@@ -10,7 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"slices"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +40,7 @@ type principal struct {
 	name    string
 	admin   bool
 	grants  []grant
-	sources []string // connectors (mounted catalogs) it may read whole
+	sources map[string][][2]string // connectors it may read, by lowercased name: the tables picked, or nil for all
 	user    int64
 	token   int64
 	expires time.Time // zero: never
@@ -54,14 +54,27 @@ func caller(ctx context.Context) *principal {
 }
 
 // may reports whether p may read (or write) path: [catalog, schema] or [catalog, schema, table] in
-// the lake, or [catalog] for a connector, which is granted whole and only to read. DuckDB names are
-// case-insensitive, so grants match that way.
+// the lake, or a connector read ["", connector, schema, table], or ["", connector] when what it
+// reads isn't one table (see walk). Connectors are only read. Lake names are case-insensitive, as in
+// DuckDB, so grants match that way; a connector's picked tables are PostgreSQL names and match exactly.
 func (p *principal) may(path []string, write bool) bool {
 	if p.admin {
 		return true
 	}
-	if len(path) == 1 {
-		return !write && slices.ContainsFunc(p.sources, func(c string) bool { return strings.EqualFold(c, path[0]) })
+	if len(path) > 1 && path[0] == "" {
+		tables, ok := p.sources[strings.ToLower(path[1])]
+		if write || !ok {
+			return false
+		}
+		if tables == nil {
+			return true // the whole connector, as its login sees it
+		}
+		for _, t := range tables {
+			if len(path) == 4 && t[0] == path[2] && t[1] == path[3] {
+				return true
+			}
+		}
+		return false
 	}
 	if len(path) < 2 || len(path) > 3 || !strings.EqualFold(path[0], "lake") {
 		return false
@@ -186,7 +199,7 @@ func (t *tokens) load(ctx context.Context, hash []byte) (*principal, error) {
 		FROM control.user_roles ur JOIN control.data_grants g ON g.role = ur.role
 		WHERE ur.user_id = $1`
 	const sources = `
-		SELECT DISTINCT c.name
+		SELECT DISTINCT c.name, c.tables::text
 		FROM control.user_roles ur JOIN control.connector_grants g ON g.role = ur.role
 		JOIN control.connectors c ON c.name = g.connector
 		WHERE ur.user_id = $1 AND c.enabled AND c.role = 'source'`
@@ -237,12 +250,23 @@ func (t *tokens) load(ctx context.Context, hash []byte) (*principal, error) {
 		return nil, unavailable(err)
 	}
 	defer srows.Close()
+	p.sources = map[string][][2]string{}
 	for srows.Next() {
 		var c string
-		if err := srows.Scan(&c); err != nil {
+		var picked sql.NullString
+		if err := srows.Scan(&c, &picked); err != nil {
 			return nil, unavailable(err)
 		}
-		p.sources = append(p.sources, c)
+		var tables [][2]string
+		if picked.Valid {
+			if err := json.Unmarshal([]byte(picked.String), &tables); err != nil {
+				return nil, unavailable(err)
+			}
+			if tables == nil {
+				tables = [][2]string{} // picked none: nothing, rather than everything
+			}
+		}
+		p.sources[strings.ToLower(c)] = tables
 	}
 	if err := srows.Err(); err != nil {
 		return nil, unavailable(err)
@@ -311,12 +335,12 @@ func allow(ctx context.Context, conn *sql.Conn, q string) (*sql.Conn, func(), er
 	}
 	for _, w := range writes {
 		if !p.may(w, true) {
-			return nil, nil, status.Errorf(codes.PermissionDenied, "%s has no write grant on %s", p.name, strings.Join(w, "."))
+			return nil, nil, status.Errorf(codes.PermissionDenied, "%s has no write grant on %s", p.name, dotted(w))
 		}
 	}
 	for _, r := range reads {
 		if !p.may(r, false) {
-			return nil, nil, status.Errorf(codes.PermissionDenied, "%s has no read grant on %s", p.name, strings.Join(r, "."))
+			return nil, nil, status.Errorf(codes.PermissionDenied, "%s has no read grant on %s", p.name, dotted(r))
 		}
 	}
 	return conn, func() {}, nil
@@ -386,13 +410,17 @@ func walk(n any, reads, writes *[][]string, catalog *bool) error {
 				if p := qualified(v["function_data"]); p != nil {
 					*reads = append(*reads, p)
 				} else if fn := strings.Join(namePath(v["qname"]), "."); fn == "system.main.postgres_query" {
-					// A read of a mounted PostgreSQL connector (its views read through this): what it
-					// reads is SQL for PostgreSQL, so the grant covers the whole connector.
-					c, err := pushedDown(v)
+					// A read of a mounted PostgreSQL connector (its views read through this). The path
+					// starts with "", which no qualified name has, so it can't be mistaken for one.
+					c, sql, err := pushedDown(v)
 					if err != nil {
 						return err
 					}
-					*reads = append(*reads, []string{c})
+					if m := oneTable.FindStringSubmatch(sql); m != nil {
+						*reads = append(*reads, []string{"", c, unquote(m[1]), unquote(m[2])})
+					} else {
+						*reads = append(*reads, []string{"", c}) // any other SQL: only a grant on every table allows it
+					}
 				} else if fn := strings.Join(namePath(v["qname"]), "."); catalogFns[fn] {
 					*catalog = true
 				} else if !harmless[fn] {
@@ -425,30 +453,41 @@ func walk(n any, reads, writes *[][]string, catalog *bool) error {
 	return nil
 }
 
-// pushedDown returns the connector a postgres_query scan reads: the Quack server attaches
-// connector pos's PostgreSQL as pos__pg. Any other catalog is refused, DuckLake's own catalog
-// database among them, as is a scan that may change PostgreSQL (attached read-only as well).
-func pushedDown(get map[string]any) (string, error) {
+// oneTable is the SQL of the view the Quack server makes for a connector's table: it reads
+// exactly that table, so a grant on only some of the connector's tables can allow it.
+var oneTable = regexp.MustCompile(`^SELECT \* FROM "((?:[^"]|"")+)"\."((?:[^"]|"")+)"$`)
+
+func unquote(ident string) string { return strings.ReplaceAll(ident, `""`, `"`) }
+
+// dotted names a path in an error message.
+func dotted(path []string) string { return strings.TrimPrefix(strings.Join(path, "."), ".") }
+
+// pushedDown returns the connector a postgres_query scan reads and the SQL it sends: the Quack
+// server attaches connector pos's PostgreSQL as pos__pg. Any other catalog is refused, DuckLake's
+// own catalog database among them, as is a scan that may change PostgreSQL (attached read-only as well).
+func pushedDown(get map[string]any) (string, string, error) {
 	refuse := status.Error(codes.PermissionDenied, "postgres_query is allowed only on a connector you may read")
 	params, _ := get["parameters"].([]any)
-	if len(params) < 1 {
-		return "", refuse
+	if len(params) < 2 {
+		return "", "", refuse
 	}
 	first, _ := params[0].(map[string]any)
 	raw, _ := first["value"].(string)
+	second, _ := params[1].(map[string]any)
+	sql, isText := second["value"].(string)
 	c, ok := strings.CutSuffix(strings.ToLower(raw), "__pg")
-	if !ok || c == "" || strings.HasPrefix(c, "_") {
-		return "", refuse
+	if !ok || c == "" || strings.HasPrefix(c, "_") || !isText {
+		return "", "", refuse
 	}
 	named, _ := get["named_parameters"].([]any)
 	for _, n := range named {
 		kv, _ := n.(map[string]any)
 		val, _ := kv["value"].(map[string]any)
 		if kv["key"] == "modifies_database" && val["value"] != false {
-			return "", status.Error(codes.PermissionDenied, "connectors are read-only")
+			return "", "", status.Error(codes.PermissionDenied, "connectors are read-only")
 		}
 	}
-	return c, nil
+	return c, sql, nil
 }
 
 // qualified returns m.qualified_name.path, or nil if there is none.

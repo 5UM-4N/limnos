@@ -197,8 +197,8 @@ networkPolicy:
     # - ipBlock: {cidr: 10.0.12.0/24}
   s3:
     to: []
-  # Extra egress rules for the Quack servers: the databases of the PostgreSQL source connectors they
-  # mount. Empty: connectors can't be reached while network policies are on.
+  # Extra egress rules for the Quack servers and the control plane: the databases of the PostgreSQL
+  # source connectors they mount and browse. Empty: connectors can't be reached while network policies are on.
   connectorEgress: []
     # - to: [{ipBlock: {cidr: 10.0.20.0/24}}]
     #   ports: [{port: 5432}]
