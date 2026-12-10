@@ -271,3 +271,16 @@ spec:
 {{- end -}}
 {{- mulf (float64 $n) $f | floor | int64 -}}
 {{- end -}}
+
+{{/* Whole CPUs in a Kubernetes CPU quantity such as 250m, 1500m, 2 or "1.5", rounded down, at least 1. */}}
+{{- define "limnos.cpuThreads" -}}
+{{- $c := toString . -}}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?m?$" $c) -}}
+{{- fail (printf "%q is not a CPU quantity such as 2 or 500m" $c) -}}
+{{- end -}}
+{{- if hasSuffix "m" $c -}}
+{{- max 1 (div (trimSuffix "m" $c | float64 | floor | int64) 1000) -}}
+{{- else -}}
+{{- max 1 (float64 $c | floor | int64) -}}
+{{- end -}}
+{{- end -}}

@@ -37,8 +37,8 @@ quack:
   # DuckDB memory_limit. Empty: 75% of resources.limits.memory, as the server reads it from its
   # container. Set it to override; keep it well under the container memory limit.
   memoryLimit: ""
-  # DuckDB threads. Empty: resources.limits.cpu rounded down (at least 1), or, without a CPU limit,
-  # every core of the node.
+  # DuckDB threads. Empty: resources.limits.cpu, or without a limit resources.requests.cpu, rounded
+  # down, at least 1 (1 with the request below). Without either, every core of the node.
   threads: ""
   resources:
     requests:

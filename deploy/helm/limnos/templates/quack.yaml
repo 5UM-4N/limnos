@@ -61,7 +61,12 @@ spec:
             - name: MEMORY_LIMIT
               value: {{ . | quote }}
             {{- end }}
-            {{- with $pool.threads | default .Values.quack.threads }}
+            {{- $res := $pool.resources | default .Values.quack.resources | default dict }}
+            {{- $cpu := dig "limits" "cpu" (dig "requests" "cpu" "" $res) $res }}
+            {{- /* server.py reads a CPU limit itself, but not a request: without a limit DuckDB would run a thread per node core. */}}
+            {{- $threads := $pool.threads | default .Values.quack.threads }}
+            {{- if and (not $threads) $cpu }}{{ $threads = include "limnos.cpuThreads" $cpu }}{{ end }}
+            {{- with $threads }}
             - name: THREADS
               value: {{ . | quote }}
             {{- end }}
