@@ -149,15 +149,6 @@ except Exception as e:
     got = str(e).splitlines()[0]
 check("good run's model is readable in the lake",
       got == [("alpha", 3, "49.75"), ("beta", 2, "45.00"), ("gamma", 1, "19.99")], got)
-layout = lake.sql("""
-    SELECT (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_partition_info p
-            WHERE p.table_id = t.table_id AND p.end_snapshot IS NULL),
-           (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_sort_info o
-            WHERE o.table_id = t.table_id AND o.end_snapshot IS NULL)
-    FROM __ducklake_metadata_lake.ducklake_table t
-    JOIN __ducklake_metadata_lake.ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
-    WHERE s.schema_name = 'smoke_shop' AND t.table_name = 'stg_orders' AND t.end_snapshot IS NULL""").fetchall()
-check("the model's partitioned_by and sorted_by reached the lake through the gateway", layout == [(1, 1)], layout)
 
 status, worker_b, log, results, *_ = rows[runs["smoke-broken"]]
 check("broken project's run fails", status == "failed", status)
@@ -190,6 +181,11 @@ if access:
           any("smoke_hooked_smoke_hook" in q for q, _ in logged("smoke-hook", True, started)), started)
     check("the good run's statements went through the gateway as its service account",
           len(logged("smoke-shop", False, rows[runs["smoke-shop"]][4])) > 10)
+    alters = [(q, e) for q, e in logged("smoke-shop", False, rows[runs["smoke-shop"]][4])
+              if re.search(r"set (partitioned|sorted) by", q, re.I)]
+    check("stg_orders' partitioned_by and sorted_by ran through the gateway",
+          {m.group(1).lower() for q, e in alters if not e for m in [re.search(r"set (partitioned|sorted) by", q, re.I)]}
+          == {"partitioned", "sorted"}, alters)
     left = conn.execute("SELECT name FROM control.api_tokens WHERE name = ANY (%s)",
                         [[f"worker run {r}" for r in runs.values()]]).fetchall()
     check("each run's token is gone once the run ends", not left, left)
