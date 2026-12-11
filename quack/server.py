@@ -177,10 +177,10 @@ if threads:
 con.execute("SET temp_directory = '/tmp/spill'")
 if env.get("MAX_TEMP_DIRECTORY_SIZE"):
     con.execute(f"SET max_temp_directory_size = {q(env['MAX_TEMP_DIRECTORY_SIZE'])}")
-# Lake data files are never rewritten in place, so cached S3 metadata and Parquet footers don't go stale. Off
-# until a benchmark shows a gain: the Phase 0 profile saw no HEADs and no repeated GETs without them.
-con.execute(f"SET GLOBAL enable_http_metadata_cache = {on('HTTP_METADATA_CACHE', 'false')}")
-con.execute(f"SET GLOBAL parquet_metadata_cache = {on('PARQUET_METADATA_CACHE', 'false')}")
+# Lake data files are never rewritten in place, so cached S3 metadata and Parquet footers don't go stale. On
+# since a bench pair (#22) ran 4 to 9% faster with them on TPC-H and the dashboard mix.
+con.execute(f"SET GLOBAL enable_http_metadata_cache = {on('HTTP_METADATA_CACHE')}")
+con.execute(f"SET GLOBAL parquet_metadata_cache = {on('PARQUET_METADATA_CACHE')}")
 con.execute(f"SET GLOBAL enable_external_file_cache = {on('EXTERNAL_FILE_CACHE')}")
 con.execute("LOAD quack; LOAD ducklake; LOAD httpfs; LOAD postgres")
 

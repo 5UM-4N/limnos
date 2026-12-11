@@ -47,11 +47,11 @@ quack:
       memory: 512Mi
     limits:
       memory: 1Gi
-  # In-memory caches. The external file cache (data of the files read, within memoryLimit) is on.
-  # The S3 metadata and Parquet footer caches are off until a benchmark shows they help.
+  # In-memory caches: data of the files read (within memoryLimit), S3 object metadata and Parquet
+  # footers. Lake files are never rewritten in place, so nothing cached goes stale.
   caches:
-    httpMetadata: false
-    parquetMetadata: false
+    httpMetadata: true
+    parquetMetadata: true
     externalFile: true
   # Statements bigger than memoryLimit spill to an emptyDir of at most this size (node disk, or
   # memory with medium: Memory, where it counts against the memory limit: the chart then refuses a
