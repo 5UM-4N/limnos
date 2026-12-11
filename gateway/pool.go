@@ -13,7 +13,7 @@
 // warm); busier, it is placed like any other. Long statements (see runs) and
 // pinned models together hold at most one fewer slots than a server has, so short statements,
 // such as dashboards', never wait behind them all. Only servers that answer, run the
-// gateway's DuckDB version and have the lake attached are in rotation. A server the gateway can't reach leaves rotation until check finds it back;
+// gateway's DuckDB version, have the lake attached and aren't shutting down are in rotation. A server the gateway can't reach leaves rotation until check finds it back;
 // queries go to the others, and fail UNAVAILABLE only while none answers.
 package main
 
@@ -444,14 +444,16 @@ func (s *slot) probe(ctx context.Context) (map[string]any, error) {
 	defer disconnect(conn)
 	var version, limit string
 	var threads, memory, working, spill int64
-	var lake bool
+	var lake, draining bool
 	err = conn.QueryRowContext(ctx, "SELECT version(), current_setting('memory_limit'), current_setting('threads')::BIGINT, "+
 		"(SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory()), "+
 		// what running statements use: the file and metadata caches fill memory on an idle server too
 		"(SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory() WHERE tag NOT IN ('EXTERNAL_FILE_CACHE', 'OBJECT_CACHE')), "+
 		"(SELECT coalesce(sum(temporary_storage_bytes), 0)::BIGINT FROM duckdb_memory()), "+
-		"EXISTS (SELECT 1 FROM duckdb_databases() WHERE database_name = 'lake')").
-		Scan(&version, &limit, &threads, &memory, &working, &spill, &lake)
+		"EXISTS (SELECT 1 FROM duckdb_databases() WHERE database_name = 'lake'), "+
+		// made when the server is stopping (see quack/server.py): it finishes what runs, takes nothing new
+		"EXISTS (SELECT 1 FROM duckdb_tables() WHERE database_name = 'memory' AND schema_name = 'main' AND table_name = 'draining')").
+		Scan(&version, &limit, &threads, &memory, &working, &spill, &lake, &draining)
 	if err != nil {
 		return map[string]any{"error": err.Error()}, err
 	}
@@ -459,6 +461,8 @@ func (s *slot) probe(ctx context.Context) (map[string]any, error) {
 		"working_bytes": working, "spill_bytes": spill}
 	// A model must see what the models before it wrote, wherever they ran: only the lake is shared.
 	switch {
+	case draining:
+		err = errors.New("it is shutting down")
 	case !lake:
 		err = errors.New("it has no lake attached")
 	case localVersion != "" && version != localVersion:

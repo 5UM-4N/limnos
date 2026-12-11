@@ -34,6 +34,10 @@ quack:
     repository: ghcr.io/naaico-tech/limnos-quack
     tag: "0.1.0"
     pullPolicy: IfNotPresent
+  # How long a stopping server (a rolling restart, a scale-down) may take to finish the statements
+  # it runs; the gateways send new ones to the other servers meanwhile. Set it above your longest
+  # statements: one still running 5 seconds before this ends fails.
+  terminationGracePeriodSeconds: 60
   # DuckDB memory_limit. Empty: 75% of resources.limits.memory. Set it to override; keep it well
   # under the container memory limit. A pool's own memoryLimit, then its own resources, win over this.
   memoryLimit: ""

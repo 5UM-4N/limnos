@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import signal
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -232,11 +233,28 @@ con.execute("SET lock_configuration = true")
 
 open("/tmp/ready", "w").close()
 print("quack server ready", flush=True)
-# As PID 1 in its container, the server would ignore SIGTERM and go on taking statements until the
-# SIGKILL after the grace period (30 s on Kubernetes). Exit at once instead: statements running here
-# fail either way, and the gateways send new ones to their other servers meanwhile.
-signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+# On SIGTERM (a rolling restart, a scale-down), drain: the gateways take this server out of rotation
+# once they see memory.main.draining (see probe in gateway/pool.go, which checks every 2 s), and it
+# exits when no statement has run for SETTLE seconds, or after QUACK_DRAIN_SECONDS (keep it under the
+# grace period before SIGKILL). As PID 1 in its container it would otherwise ignore SIGTERM.
+stopping = threading.Event()
+signal.signal(signal.SIGTERM, lambda *_: stopping.set())
 every = int(env.get("CONNECTOR_REFRESH_SECONDS", "30"))
-while True:
-    time.sleep(every)
+while not stopping.wait(every):
     refresh()
+
+SETTLE = 5  # longer than a gateway's check, so no statement is still on its way here
+deadline = time.monotonic() + int(env.get("QUACK_DRAIN_SECONDS", "25"))
+cur.execute("CREATE TABLE draining AS SELECT now() AS since")
+os.remove("/tmp/ready")
+print("quack server draining", flush=True)
+idle_since = time.monotonic()
+while time.monotonic() < deadline:
+    if cur.execute("SELECT count(*) FROM quack_active_connections() WHERE state = 'active'").fetchone()[0]:
+        idle_since = time.monotonic()
+    elif time.monotonic() - idle_since >= SETTLE:
+        break
+    time.sleep(0.2)
+else:
+    print("quack server stopping with statements still running", flush=True)
+os._exit(0)

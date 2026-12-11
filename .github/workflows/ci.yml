@@ -62,6 +62,7 @@ jobs:
 
       - run: make up
       - run: make smoke
+      - run: make drain-test
       - run: make worker-smoke
       - run: make control-smoke
 
