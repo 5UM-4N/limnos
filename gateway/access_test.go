@@ -309,9 +309,9 @@ func TestCheckCache(t *testing.T) {
 		q    string
 		want bool
 	}{{reader, q, true}, {reader, "SELECT * FROM lake.sales.orders", true}, {writer, "INSERT INTO lake.sales.orders VALUES (1)", false}} {
-		_, done, ro, err := allow(context.WithValue(context.Background(), principalKey{}, c.p), conn, c.q)
-		if err != nil || ro != c.want {
-			t.Errorf("%q: readOnly %v, %v; want %v", c.q, ro, err, c.want)
+		_, done, v, err := allow(context.WithValue(context.Background(), principalKey{}, c.p), conn, c.q)
+		if ro := v.readOnly; err != nil || ro != c.want {
+			t.Errorf("%q: readOnly %v, %v; want %v", c.q, v.readOnly, err, c.want)
 		} else {
 			done()
 		}

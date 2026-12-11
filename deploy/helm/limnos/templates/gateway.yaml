@@ -126,6 +126,15 @@ spec:
               value: /tls/ca.crt
             - name: MAX_CONCURRENT_QUERIES
               value: {{ .Values.gateway.maxConcurrentQueries | quote }}
+            - name: RESULT_CACHE_MB
+              value: {{ .Values.gateway.resultCacheMB | quote }}
+            {{- with .Values.gateway.redisSecret }}
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: url
+            {{- end }}
           ports:
             - name: flight
               containerPort: 31337

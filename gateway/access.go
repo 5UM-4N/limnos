@@ -310,15 +310,14 @@ func (s authedStream) Context() context.Context { return s.ctx }
 //
 // It returns the connection q runs on, and a function to call once q is done: conn itself, or
 // for a statement that only reads catalog metadata, a private catalog holding just what the
-// caller may read (see catalog.go). readOnly says the check found q writes nothing; it is false
-// for statements that aren't checked.
-func allow(ctx context.Context, conn *sql.Conn, q string) (run *sql.Conn, done func(), readOnly bool, err error) {
+// caller may read (see catalog.go), and what the check found (see verdict).
+func allow(ctx context.Context, conn *sql.Conn, q string) (run *sql.Conn, done func(), v verdict, err error) {
 	p := caller(ctx)
 	if p == nil {
-		return nil, nil, false, status.Error(codes.Unauthenticated, "missing or invalid token")
+		return nil, nil, v, status.Error(codes.Unauthenticated, "missing or invalid token")
 	}
 	if p.admin || pinned(conn) && txWord(q) != "" { // a pinned model's BEGIN, COMMIT or ROLLBACK (see pin.go)
-		return conn, func() {}, false, nil
+		return conn, func() {}, v, nil
 	}
 	var plan string
 	var snap uint64
@@ -327,42 +326,53 @@ func allow(ctx context.Context, conn *sql.Conn, q string) (run *sql.Conn, done f
 	t := time.Now()
 	if c, ok := checks.get(key); ok && reuse {
 		if err := conn.QueryRowContext(ctx, snapshotSQL).Scan(&snap); err != nil {
-			return nil, nil, false, err
+			return nil, nil, v, err
 		}
 		if snap == c.snap {
 			stats.stage("check", time.Since(t))
-			return conn, func() {}, true, p.mayRead(c.reads)
+			return conn, func() {}, verdict{readOnly: true, snap: snap, atSnap: true}, p.mayRead(c.reads)
 		}
 	}
 	if err = conn.QueryRowContext(ctx, "SELECT json_serialize_plan("+quote(q)+")::VARCHAR").Scan(&plan); err != nil {
-		return nil, nil, false, err
+		return nil, nil, v, err
 	}
 	reads, writes, catalog, err := tablesIn([]byte(plan))
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, v, err
 	}
 	// Only lake reads ask for the snapshot, so connector statements don't depend on the lake's
 	// catalog database. Same transaction, so it is the snapshot q was just planned at.
 	if reuse && !catalog && len(writes) == 0 && inLake(reads) && conn.QueryRowContext(ctx, snapshotSQL).Scan(&snap) == nil {
 		checks.put(key, checked{snap, reads})
+		v.snap, v.atSnap = snap, true
 	}
 	stats.stage("check", time.Since(t))
 	if catalog {
 		if len(reads)+len(writes) > 0 {
-			return nil, nil, false, status.Error(codes.PermissionDenied, "catalog metadata can't be combined with tables in one statement")
+			return nil, nil, v, status.Error(codes.PermissionDenied, "catalog metadata can't be combined with tables in one statement")
 		}
 		run, done, err = privateCatalog(ctx, conn, p)
-		return run, done, true, err
+		return run, done, verdict{readOnly: true}, err
 	}
 	for _, w := range writes {
 		if !p.may(w, true) {
-			return nil, nil, false, status.Errorf(codes.PermissionDenied, "%s has no write grant on %s", p.name, dotted(w))
+			return nil, nil, v, status.Errorf(codes.PermissionDenied, "%s has no write grant on %s", p.name, dotted(w))
 		}
 	}
 	if err = p.mayRead(reads); err != nil {
-		return nil, nil, false, err
+		return nil, nil, v, err
 	}
-	return conn, func() {}, len(writes) == 0, nil
+	v.readOnly = len(writes) == 0
+	return conn, func() {}, v, nil
+}
+
+// verdict is what allow found about a statement: readOnly, it writes nothing (false for one that
+// isn't checked); snap, when atSnap, the lake snapshot it runs at, known for a read of lake tables
+// alone on a default Quack session (see checks), whose result is then the same for any caller.
+type verdict struct {
+	readOnly bool
+	snap     uint64
+	atSnap   bool
 }
 
 func (p *principal) mayRead(reads [][]string) error {

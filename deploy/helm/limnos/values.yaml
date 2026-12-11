@@ -77,6 +77,12 @@ gateway:
   # Queries one gateway runs at once on each Quack server; more wait in line (up to 30s, then
   # "gateway busy"). A server can so run up to this many times the pool's gateways at once.
   maxConcurrentQueries: 4
+  # Results of statements sent with an x-limnos-cache header (see the README), kept in each
+  # gateway's memory up to this many MiB; 0 turns the result cache off.
+  resultCacheMB: 64
+  # Keep cached results in Redis instead, shared by every gateway: the name of a Secret whose
+  # "url" key holds a redis:// or rediss:// URL. resultCacheMB / 64 still caps one result.
+  redisSecret: ""
   # The gateway's own PostgreSQL login. The control plane creates it (or, if postgresql.user can't
   # create roles, finds it already made) and grants it only what the gateway needs: reading tokens,
   # users, roles and grants, and writing the statement log. The password is generated on install
