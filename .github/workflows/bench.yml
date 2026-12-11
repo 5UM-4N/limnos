@@ -15,9 +15,9 @@ on:
         description: Dashboard session counts
         default: "1,8"
       metadata_caches:
-        description: Turn on the S3 metadata and Parquet footer caches
+        description: S3 metadata and Parquet footer caches (on by default)
         type: boolean
-        default: false
+        default: true
   schedule:
     - cron: "17 3 * * *"
 
@@ -43,7 +43,7 @@ jobs:
       SF: ${{ inputs.sf || '0.1' }}
       RUNS: ${{ inputs.runs || '20' }}
       LEVELS: ${{ inputs.levels || '1,8' }}
-      QUACK_METADATA_CACHES: ${{ inputs.metadata_caches && 'true' || 'false' }}
+      QUACK_METADATA_CACHES: ${{ github.event_name == 'workflow_dispatch' && !inputs.metadata_caches && 'false' || 'true' }} # nightly: on
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
