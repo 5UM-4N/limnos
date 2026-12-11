@@ -105,6 +105,59 @@ func TestPoolSpreads(t *testing.T) {
 	}
 }
 
+// Long statements and pinned models together hold one fewer slots than a server has, so a short
+// statement still gets one; a long one waits until another long one is done.
+func TestLongLeaveRoom(t *testing.T) {
+	none := func() (*sql.DB, error) { return nil, nil }
+	srv := &quackServer{uri: "a", slots: 3, open: none}
+	p := newPool([]*quackServer{srv}, time.Second)
+	ctx := context.Background()
+	pin, err := p.acquireFor(ctx, usePin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long, err := p.acquireFor(ctx, useLong)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := p.acquireFor(cctx, useLong); status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("a third heavy statement on 3 slots: got %v, want to wait", err)
+	}
+	waited := make(chan *slot)
+	go func() { s, _ := p.acquireFor(ctx, useLong); waited <- s }()
+	for p.mu.Lock(); len(p.waiters) == 0; p.mu.Lock() {
+		p.mu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+	p.mu.Unlock()
+	short, err := p.acquire(ctx) // passes the waiting long statement
+	if err != nil {
+		t.Fatalf("a short statement with a slot left: %v", err)
+	}
+	p.release(short)
+	p.release(long)
+	if s := <-waited; s == nil || !s.long || srv.long != 1 {
+		t.Fatalf("the waiting long statement didn't get the long slot back: %v, long %d", s, srv.long)
+	}
+	p.unpin(pin)
+}
+
+func TestRunsClassify(t *testing.T) {
+	r := runTimes{keyed: keyed[time.Duration]{m: map[[32]byte]time.Duration{}}, limit: time.Second}
+	fast, slow, unseen := [32]byte{1}, [32]byte{2}, [32]byte{3}
+	r.put(fast, 50*time.Millisecond)
+	r.put(slow, 3*time.Second)
+	if r.use(fast) != useShort || r.use(slow) != useLong || r.use(unseen) != useShort {
+		t.Fatal("classified wrong")
+	}
+	r.limit = 0
+	if r.use(slow) != useShort {
+		t.Fatal("limit 0 should make every statement short")
+	}
+}
+
 // A live statement is listed until it finishes. A kill cancels its context and becomes its
 // error, naming who killed it; a statement that ends by itself keeps its own outcome.
 func TestLiveKill(t *testing.T) {
