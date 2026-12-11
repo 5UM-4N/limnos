@@ -363,16 +363,24 @@ func allow(ctx context.Context, conn *sql.Conn, q string) (run *sql.Conn, done f
 		return nil, nil, v, err
 	}
 	v.readOnly = len(writes) == 0
+	for _, r := range reads {
+		if v.readOnly && len(r) == 4 && r[0] == "" { // a connector table (see pushdown.go)
+			v.scans = scansIn([]byte(plan))
+			break
+		}
+	}
 	return conn, func() {}, v, nil
 }
 
 // verdict is what allow found about a statement: readOnly, it writes nothing (false for one that
 // isn't checked); snap, when atSnap, the lake snapshot it runs at, known for a read of lake tables
 // alone on a default Quack session (see checks), whose result is then the same for any caller.
+// scans lists the connector tables a read takes through their views, for pushFilters.
 type verdict struct {
 	readOnly bool
 	snap     uint64
 	atSnap   bool
+	scans    []scan
 }
 
 func (p *principal) mayRead(reads [][]string) error {
@@ -516,7 +524,7 @@ func walk(n any, reads, writes *[][]string, catalog *bool) error {
 					if err != nil {
 						return err
 					}
-					if m := oneTable.FindStringSubmatch(sql); m != nil {
+					if m := oneTable.FindStringSubmatch(sql); m != nil && (m[3] == "" || safePredicate(m[3])) {
 						*reads = append(*reads, []string{"", c, unquote(m[1]), unquote(m[2])})
 					} else {
 						*reads = append(*reads, []string{"", c}) // any other SQL: only a grant on every table allows it
@@ -555,7 +563,8 @@ func walk(n any, reads, writes *[][]string, catalog *bool) error {
 
 // oneTable is the SQL of the view the Quack server makes for a connector's table: it reads
 // exactly that table, so a grant on only some of the connector's tables can allow it.
-var oneTable = regexp.MustCompile(`^SELECT \* FROM "((?:[^"]|"")+)"\."((?:[^"]|"")+)"$`)
+// pushFilters adds a WHERE that safePredicate allows, which still reads only that table.
+var oneTable = regexp.MustCompile(`^SELECT \* FROM "((?:[^"]|"")+)"\."((?:[^"]|"")+)"(?: WHERE (.+))?$`)
 
 func unquote(ident string) string { return strings.ReplaceAll(ident, `""`, `"`) }
 

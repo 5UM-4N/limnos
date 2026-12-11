@@ -297,6 +297,12 @@ func (s *server) DoGetStatement(ctx context.Context, t flightsql.StatementQueryT
 				return err
 			}
 			defer done()
+			sent := query
+			if len(v.scans) > 0 && !pinned(conn) { // see pushdown.go
+				if pushed := pushFilters(ctx, conn, query, v.scans); pushed != "" {
+					sent = pushed
+				}
+			}
 			// send streams rdr to the client, keeping a copy in k unless it is nil.
 			send := func(rdr array.RecordReader, k *keeper) error {
 				schema <- rdr.Schema()
@@ -344,7 +350,7 @@ func (s *server) DoGetStatement(ctx context.Context, t flightsql.StatementQueryT
 				if err != nil {
 					return err
 				}
-				rdr, err := ar.QueryContext(ctx, query)
+				rdr, err := ar.QueryContext(ctx, sent)
 				if err != nil {
 					return err
 				}
