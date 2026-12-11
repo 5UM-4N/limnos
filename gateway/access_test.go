@@ -41,6 +41,7 @@ func planner(t *testing.T) func(p *principal, q string) error {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
+	cleanConns.Store(conn, true)
 	return func(p *principal, q string) error {
 		_, done, err := allow(context.WithValue(context.Background(), principalKey{}, p), conn, q)
 		if err == nil {
@@ -276,6 +277,8 @@ func TestCheckCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	cleanConns.Store(conn, true)
+	defer cleanConns.Delete(conn)
 	exec := func(q string) {
 		if _, err := conn.ExecContext(context.Background(), q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -306,6 +309,16 @@ func TestCheckCache(t *testing.T) {
 	check(reader, q, codes.OK)
 	exec("CREATE OR REPLACE MACRO lake.current_snapshot() AS TABLE SELECT 2::UBIGINT AS id")
 	check(reader, q, codes.PermissionDenied)
+
+	// A session an admin or a pin has used may resolve names differently: the cache isn't used.
+	exec("CREATE OR REPLACE VIEW lake.sales.v AS SELECT * FROM lake.sales.orders")
+	exec("CREATE OR REPLACE MACRO lake.current_snapshot() AS TABLE SELECT 3::UBIGINT AS id")
+	check(reader, q, codes.OK) // cached at snapshot 3
+	exec("CREATE OR REPLACE VIEW lake.sales.v AS SELECT * FROM lake.crm.customers")
+	check(reader, q, codes.OK) // a hit
+	cleanConns.Delete(conn)
+	check(reader, q, codes.PermissionDenied)
+	cleanConns.Store(conn, true)
 
 	// Statements that read outside the lake, read catalog metadata or write are never cached.
 	for _, q := range []string{"SELECT * FROM tokens", "SELECT * FROM duckdb_tables()", "INSERT INTO lake.sales.orders VALUES (1)"} {

@@ -169,7 +169,13 @@ func (s *server) session(ctx context.Context, q string, fn func(*sql.Conn) error
 		return err
 	}
 	onSlot(ctx, sl)
+	if _, t := tainted.Load(sl.db); !checked {
+		tainted.Store(sl.db, true)
+	} else if !t {
+		cleanConns.Store(conn, true)
+	}
 	defer func() {
+		cleanConns.Delete(conn)
 		onSlot(ctx, nil)
 		disconnect(conn)
 		if lost(err) { // the server restarted while the statement ran: the next query opens a new instance
