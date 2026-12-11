@@ -23,7 +23,7 @@ func planner(t *testing.T) func(p *principal, q string) error {
 	t.Helper()
 	db := openDuckDB(t)
 	for _, q := range []string{
-		"ATTACH ':memory:' AS lake",
+		"ATTACH ':memory:' AS lake", "CREATE MACRO lake.current_snapshot() AS TABLE SELECT 1::UBIGINT AS id",
 		"CREATE SCHEMA lake.sales", "CREATE SCHEMA lake.crm", "CREATE SCHEMA lake.stage",
 		"CREATE TABLE lake.sales.orders (id INT, customer INT, amount INT)",
 		"CREATE TABLE lake.crm.customers (id INT, name VARCHAR)",
@@ -41,6 +41,7 @@ func planner(t *testing.T) func(p *principal, q string) error {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
+	cleanConns.Store(conn, true)
 	return func(p *principal, q string) error {
 		_, done, err := allow(context.WithValue(context.Background(), principalKey{}, p), conn, q)
 		if err == nil {
@@ -188,7 +189,7 @@ func TestAllow(t *testing.T) {
 func TestCatalog(t *testing.T) {
 	db := openDuckDB(t)
 	for _, q := range []string{
-		"ATTACH ':memory:' AS lake",
+		"ATTACH ':memory:' AS lake", "CREATE MACRO lake.current_snapshot() AS TABLE SELECT 1::UBIGINT AS id",
 		"CREATE SCHEMA lake.sales", "CREATE SCHEMA lake.crm", "CREATE SCHEMA lake.stage", `CREATE SCHEMA lake."Odd ""name"""`,
 		"CREATE TABLE lake.sales.orders (id INT, amount DECIMAL(18, 3), tags VARCHAR[], meta STRUCT(a INT, \"b c\" VARCHAR))",
 		"CREATE TABLE lake.crm.customers (id INT, name VARCHAR)",
@@ -252,6 +253,78 @@ func TestCatalog(t *testing.T) {
 		"ATTACH '/tmp/other.db' AS other", "LOAD httpfs", "COPY (SELECT 1) TO '/tmp/out.csv'"} {
 		if _, err := local.ExecContext(context.Background(), q); err == nil {
 			t.Errorf("private catalog: %q ran", q)
+		}
+	}
+}
+
+// TestCheckCache checks that a repeat of a lake read at the same snapshot reuses the tables found
+// by planning it, still checked per caller, and that a new snapshot plans it again.
+func TestCheckCache(t *testing.T) {
+	db := openDuckDB(t)
+	for _, q := range []string{
+		"ATTACH ':memory:' AS lake", "CREATE MACRO lake.current_snapshot() AS TABLE SELECT 1::UBIGINT AS id",
+		"CREATE SCHEMA lake.sales", "CREATE SCHEMA lake.crm",
+		"CREATE TABLE lake.sales.orders (id INT)", "CREATE TABLE lake.crm.customers (id INT)",
+		"CREATE VIEW lake.sales.v AS SELECT * FROM lake.sales.orders",
+		"CREATE TABLE tokens (t VARCHAR)",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cleanConns.Store(conn, true)
+	defer cleanConns.Delete(conn)
+	exec := func(q string) {
+		if _, err := conn.ExecContext(context.Background(), q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	reader := &principal{name: "reader", grants: []grant{{schema: "sales"}}}
+	nobody := &principal{name: "nobody"}
+	check := func(p *principal, q string, want codes.Code) {
+		t.Helper()
+		_, done, err := allow(context.WithValue(context.Background(), principalKey{}, p), conn, q)
+		if err == nil {
+			done()
+		}
+		if status.Code(err) != want {
+			t.Errorf("%s, %q: got %v, want %v", p.name, q, err, want)
+		}
+	}
+	const q = "SELECT * FROM lake.sales.v"
+	check(reader, q, codes.OK)
+	check(nobody, q, codes.PermissionDenied) // a hit is still checked against the caller's grants
+	if _, ok := checks.get(sha256.Sum256([]byte(q))); !ok {
+		t.Fatal("a lake read was not cached")
+	}
+
+	// The view now reads an ungranted table. At the same snapshot the cached tables are used (in
+	// DuckLake replacing it makes a new snapshot); at the next snapshot it is planned again.
+	exec("CREATE OR REPLACE VIEW lake.sales.v AS SELECT * FROM lake.crm.customers")
+	check(reader, q, codes.OK)
+	exec("CREATE OR REPLACE MACRO lake.current_snapshot() AS TABLE SELECT 2::UBIGINT AS id")
+	check(reader, q, codes.PermissionDenied)
+
+	// A session an admin or a pin has used may resolve names differently: the cache isn't used.
+	exec("CREATE OR REPLACE VIEW lake.sales.v AS SELECT * FROM lake.sales.orders")
+	exec("CREATE OR REPLACE MACRO lake.current_snapshot() AS TABLE SELECT 3::UBIGINT AS id")
+	check(reader, q, codes.OK) // cached at snapshot 3
+	exec("CREATE OR REPLACE VIEW lake.sales.v AS SELECT * FROM lake.crm.customers")
+	check(reader, q, codes.OK) // a hit
+	cleanConns.Delete(conn)
+	check(reader, q, codes.PermissionDenied)
+	cleanConns.Store(conn, true)
+
+	// Statements that read outside the lake, read catalog metadata or write are never cached.
+	for _, q := range []string{"SELECT * FROM tokens", "SELECT * FROM duckdb_tables()", "INSERT INTO lake.sales.orders VALUES (1)"} {
+		_, _, _ = allow(context.WithValue(context.Background(), principalKey{}, reader), conn, q)
+		if _, ok := checks.get(sha256.Sum256([]byte(q))); ok {
+			t.Errorf("%q was cached", q)
 		}
 	}
 }

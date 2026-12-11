@@ -129,6 +129,7 @@ func (s *server) begin(ctx context.Context, k pinKey, fn func(*sql.Conn) error) 
 	if err != nil {
 		return err
 	}
+	tainted.Store(sl.db, true) // see clean
 	pn := &pin{key: k, sl: sl, conn: conn, since: time.Now()}
 	pinnedConns.Store(conn, pn)
 	onSlot(ctx, sl)

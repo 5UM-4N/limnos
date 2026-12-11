@@ -320,15 +320,32 @@ func allow(ctx context.Context, conn *sql.Conn, q string) (*sql.Conn, func(), er
 		return conn, func() {}, nil
 	}
 	var plan string
+	var snap uint64
+	key := sha256.Sum256([]byte(q))
+	reuse := clean(conn)
 	t := time.Now()
+	if c, ok := checks.get(key); ok && reuse {
+		if err := conn.QueryRowContext(ctx, snapshotSQL).Scan(&snap); err != nil {
+			return nil, nil, err
+		}
+		if snap == c.snap {
+			stats.stage("check", time.Since(t))
+			return conn, func() {}, p.mayRead(c.reads)
+		}
+	}
 	if err := conn.QueryRowContext(ctx, "SELECT json_serialize_plan("+quote(q)+")::VARCHAR").Scan(&plan); err != nil {
 		return nil, nil, err
 	}
-	stats.stage("check", time.Since(t))
 	reads, writes, catalog, err := tablesIn([]byte(plan))
 	if err != nil {
 		return nil, nil, err
 	}
+	// Only lake reads ask for the snapshot, so connector statements don't depend on the lake's
+	// catalog database. Same transaction, so it is the snapshot q was just planned at.
+	if reuse && !catalog && len(writes) == 0 && inLake(reads) && conn.QueryRowContext(ctx, snapshotSQL).Scan(&snap) == nil {
+		checks.put(key, checked{snap, reads})
+	}
+	stats.stage("check", time.Since(t))
 	if catalog {
 		if len(reads)+len(writes) > 0 {
 			return nil, nil, status.Error(codes.PermissionDenied, "catalog metadata can't be combined with tables in one statement")
@@ -340,12 +357,80 @@ func allow(ctx context.Context, conn *sql.Conn, q string) (*sql.Conn, func(), er
 			return nil, nil, status.Errorf(codes.PermissionDenied, "%s has no write grant on %s", p.name, dotted(w))
 		}
 	}
-	for _, r := range reads {
-		if !p.may(r, false) {
-			return nil, nil, status.Errorf(codes.PermissionDenied, "%s has no read grant on %s", p.name, dotted(r))
-		}
+	if err := p.mayRead(reads); err != nil {
+		return nil, nil, err
 	}
 	return conn, func() {}, nil
+}
+
+func (p *principal) mayRead(reads [][]string) error {
+	for _, r := range reads {
+		if !p.may(r, false) {
+			return status.Errorf(codes.PermissionDenied, "%s has no read grant on %s", p.name, dotted(r))
+		}
+	}
+	return nil
+}
+
+// snapshotSQL reads the DuckLake snapshot of the transaction it runs in. It stays put when another
+// transaction commits, so a statement planned at a snapshot reads the same tables at that snapshot.
+const snapshotSQL = "SELECT id FROM lake.current_snapshot()"
+
+// checks remembers what read-only statements over lake tables read, by statement text and the
+// snapshot they were planned at, so a repeat at the same snapshot skips json_serialize_plan
+// (about 14 ms). Grants are still checked per caller. Connector tables, catalog metadata and
+// writes are always planned. Every Quack server attaches the same lake, so snapshot ids agree.
+//
+// Statement text means the same tables only in a default Quack session: see clean. It also
+// assumes a session's transaction holds no uncommitted lake writes when a cacheable read runs;
+// true today, as DoPutPreparedStatementUpdate runs one statement template per transaction.
+// shortcut: a lake recreated under a running gateway restarts snapshot ids, so restart gateways
+// after recreating a lake; add snapshot_time to the key if that ever happens in place.
+var checks = checkCache{m: map[[32]byte]checked{}}
+
+// A Quack session belongs to a slot's DuckDB instance, not to one CONNECT: search_path, USE,
+// temporary views and macros set there outlive the statement. Checked callers can't set any (SET
+// and writes outside the lake are refused), but admins and pins can, so the instances they have
+// run on are tainted until reopened, and the conns of checked sessions on clean ones are listed.
+var tainted, cleanConns sync.Map
+
+func clean(conn *sql.Conn) bool { _, ok := cleanConns.Load(conn); return ok }
+
+type checked struct {
+	snap  uint64
+	reads [][]string
+}
+
+type checkCache struct {
+	mu sync.Mutex
+	m  map[[32]byte]checked
+}
+
+const maxChecks = 10000
+
+func (c *checkCache) get(k [32]byte) (checked, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.m[k]
+	return v, ok
+}
+
+func (c *checkCache) put(k [32]byte, v checked) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.m) >= maxChecks { // shortcut: drops everything when full, use an LRU if the hit rate suffers
+		clear(c.m)
+	}
+	c.m[k] = v
+}
+
+func inLake(reads [][]string) bool {
+	for _, r := range reads {
+		if len(r) == 0 || !strings.EqualFold(r[0], "lake") {
+			return false
+		}
+	}
+	return true
 }
 
 // Operators that touch no data by themselves. Any operator not listed here, in writeOps or
