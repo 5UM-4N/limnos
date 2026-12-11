@@ -34,6 +34,19 @@ quack:
     repository: ghcr.io/naaico-tech/limnos-quack
     tag: "0.1.0"
     pullPolicy: IfNotPresent
+  # Add Quack servers to a pool while its statements queue, and remove them once idle (each pool runs
+  # between its replicas and maxReplicas; a pool can set its own maxReplicas). Needs KEDA and a
+  # Prometheus that scrapes the gateways' /metrics (port 9090) with namespace and pod labels, as the
+  # Prometheus Operator and the usual kubernetes-pods scrape config give them. Each pool scales to
+  # ceil(statements running and waiting on its gateways / slots a server gives them), where a server
+  # gives each gateway gateway.maxConcurrentQueries slots.
+  # Every gateway attaches maxReplicas servers; those not running are out of rotation until they are.
+  autoscaling:
+    enabled: false
+    maxReplicas: 4
+    prometheusAddress: "" # e.g. http://prometheus-operated.monitoring.svc:9090
+    # How long a pool stays idle (nothing running or waiting) before it shrinks back to its replicas.
+    cooldownSeconds: 300
   # How long a stopping server (a rolling restart, a scale-down) may take to finish the statements
   # it runs; the gateways send new ones to the other servers meanwhile. Set it above your longest
   # statements: one still running 5 seconds before this ends fails.
