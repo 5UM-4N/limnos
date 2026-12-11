@@ -33,7 +33,7 @@ func TestMetrics(t *testing.T) {
 		p.acquire(context.Background())
 	}
 	p.setDown(p.servers[1], true, nil) // its busy slot no longer counts
-	p.servers[0].figures = map[string]any{"memory_bytes": int64(1024), "spill_bytes": int64(0), "threads": int64(4)}
+	p.servers[0].figures = map[string]any{"memory_bytes": int64(1024), "working_bytes": int64(512), "spill_bytes": int64(0), "threads": int64(4)}
 	p.servers[1].figures = map[string]any{"error": "unreachable"} // no figures, no lines
 	var out strings.Builder
 	m.write(&out, p)
@@ -64,6 +64,7 @@ func TestMetrics(t *testing.T) {
 		`limnos_gateway_stage_seconds_count{stage="session"} 0`,
 		`limnos_gateway_quack_running{server="quack:q-0:9494"} 2`,
 		`limnos_gateway_quack_memory_bytes{server="quack:q-0:9494"} 1024`,
+		`limnos_gateway_quack_working_bytes{server="quack:q-0:9494"} 512`,
 		`limnos_gateway_quack_spill_bytes{server="quack:q-0:9494"} 0`,
 		`limnos_gateway_quack_threads{server="quack:q-0:9494"} 4`,
 	} {

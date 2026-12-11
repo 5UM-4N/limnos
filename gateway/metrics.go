@@ -207,6 +207,7 @@ func (m *metrics) write(w io.Writer, p *pool) {
 	// From the last check (every liveEvery); a server that hasn't answered one yet has no figures.
 	for _, f := range []struct{ key, name, help string }{
 		{"memory_bytes", "limnos_gateway_quack_memory_bytes", "Memory DuckDB uses on each Quack server, at its last check."},
+		{"working_bytes", "limnos_gateway_quack_working_bytes", "Memory running statements use on each Quack server, without DuckDB's file and metadata caches, at its last check."},
 		{"spill_bytes", "limnos_gateway_quack_spill_bytes", "Temporary storage (spill) DuckDB uses on each Quack server, at its last check."},
 		{"threads", "limnos_gateway_quack_threads", "DuckDB threads setting of each Quack server, at its last check."},
 	} {
