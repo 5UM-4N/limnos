@@ -28,7 +28,7 @@
 <h2>Latest run per project</h2>
 {% if latest %}
 <table>
-  <tr><th>Project</th><th>Run</th><th>Status</th><th>Queued (UTC)</th><th>Finished</th></tr>
+  <tr><th>Project</th><th>Run</th><th>Status</th><th>Queued (UTC)</th><th>Finished (UTC)</th></tr>
   {% for r in latest %}
   <tr><td>{{ r.project }}</td><td><a href="/runs/{{ r.id }}">#{{ r.id }}</a></td><td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
       <td><time>{{ r.queued_at.strftime('%Y-%m-%d %H:%M:%S') }}</time></td><td><time>{{ r.finished_at.strftime('%Y-%m-%d %H:%M:%S') if r.finished_at else '' }}</time></td></tr>

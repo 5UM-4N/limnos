@@ -9,6 +9,7 @@
 this secret as the secret token, push events.</p>
 <div class="copy"><pre class="secret">{{ webhook.secret }}</pre></div>
 {% endif %}
+{% if projects %}
 <table>
   <tr><th>Project</th><th>Kind</th><th>Git URL</th><th>Ref</th><th>Target schema</th><th>Runs as</th><th>Webhook</th><th></th></tr>
   {% for p in projects %}
@@ -18,10 +19,11 @@ this secret as the secret token, push events.</p>
       <td>{{ 'on' if p.webhook else 'off' }}{% if 'projects.manage' in me.perms %}
           <form class="inline" method="post" action="/projects/{{ p.id }}/webhook-secret"><button{% if p.webhook %} data-confirm="Replace the webhook secret of {{ p.name }}? Pushes are refused until the Git host has the new one."{% endif %}>{{ 'New secret' if p.webhook else 'Set up' }}</button></form>{% endif %}</td>
       <td>{% if 'runs.trigger' in me.perms %}<form method="post" action="/projects/{{ p.id }}/run"><button class="primary">Run now</button></form>{% endif %}</td></tr>
-  {% else %}
-  <tr><td colspan="8" class="muted">No projects yet.</td></tr>
   {% endfor %}
 </table>
+{% else %}
+<p class="muted">No projects yet.{% if 'projects.manage' in me.perms %} Add a dbt project's Git repository below.{% endif %}</p>
+{% endif %}
 <p class="muted">Each project runs as its own service account. A run starts only if that account's roles grant
 write on every schema and table the project builds{% if 'users.manage' in me.perms %}; give it a role with those grants on the <a href="/roles">Roles</a> and <a href="/users">Users</a> pages{% endif %}.
 With a webhook, a push to the project's ref queues a run; pushes to other branches are ignored.{% if 'users.manage' in me.perms %}
@@ -31,15 +33,17 @@ It also works with the gateway, for dbt run from outside with dbt-limnos, if tho
 Revoke it on the <a href="/tokens">SQL tokens</a> page.{% endif %}</p>
 <h2>Schedules</h2>
 <p class="muted">Cron expressions in UTC: minute hour day month weekday.</p>
+{% if schedules %}
 <table>
   <tr><th>Project</th><th>Cron</th><th>Next run (UTC)</th><th></th></tr>
   {% for s in schedules %}
   <tr><td>{{ s.project }}</td><td><code>{{ s.cron }}</code></td><td><time>{{ s.next_run_at.strftime('%Y-%m-%d %H:%M') }}</time></td>
       <td>{% if 'projects.manage' in me.perms %}<form method="post" action="/schedules/{{ s.id }}/delete"><button data-confirm="Delete the schedule {{ s.cron }} of {{ s.project }}?">Delete</button></form>{% endif %}</td></tr>
-  {% else %}
-  <tr><td colspan="4" class="muted">No schedules.</td></tr>
   {% endfor %}
 </table>
+{% else %}
+<p class="muted">No schedules. Projects run only when started by hand or by a webhook.</p>
+{% endif %}
 {% if 'projects.manage' in me.perms %}
 <form method="post" action="/projects">
   <fieldset>
