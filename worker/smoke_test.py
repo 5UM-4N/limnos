@@ -55,6 +55,10 @@ def git(repo, *args):
 base = Path(tempfile.mkdtemp())
 repo = base / "shop"
 shutil.copytree("/examples/shop", repo)
+# A table with a DuckLake layout, as a large model would set it (see the README's "Partitioning and sort order").
+(repo / "models" / "orders_by_date.sql").write_text(
+    "{{ config(materialized='table', partitioned_by='year(ordered_at)', sorted_by='ordered_at') }}\n"
+    "select * from {{ ref('stg_orders') }}\n")
 git(repo, "init", "-q", "-b", "main")
 git(repo, "add", "-A")
 git(repo, "commit", "-qm", "sample")
@@ -183,7 +187,7 @@ if access:
           len(logged("smoke-shop", False, rows[runs["smoke-shop"]][4])) > 10)
     alters = [(q, e) for q, e in logged("smoke-shop", False, rows[runs["smoke-shop"]][4])
               if re.search(r"set (partitioned|sorted) by", q, re.I)]
-    check("stg_orders' partitioned_by and sorted_by ran through the gateway",
+    check("orders_by_date's partitioned_by and sorted_by ran through the gateway",
           {m.group(1).lower() for q, e in alters if not e for m in [re.search(r"set (partitioned|sorted) by", q, re.I)]}
           == {"partitioned", "sorted"}, alters)
     left = conn.execute("SELECT name FROM control.api_tokens WHERE name = ANY (%s)",
