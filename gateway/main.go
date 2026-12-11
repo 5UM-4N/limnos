@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -256,11 +257,13 @@ func (s *server) DoGetStatement(ctx context.Context, t flightsql.StatementQueryT
 	query := string(t.GetStatementHandle())
 	schema, errc, out := make(chan *arrow.Schema, 1), make(chan error, 1), make(chan flight.StreamChunk)
 	go func() {
-		defer close(out)
+		var ended sync.Once
+		end, early := func() { ended.Do(func() { close(out) }) }, false
+		defer end()
 		started, start, rows := false, time.Now(), int64(0)
 		ctx, lq := inflight.track(ctx, query)
 		err := s.session(ctx, query, func(conn *sql.Conn) error {
-			run, done, err := allow(ctx, conn, query)
+			run, done, readOnly, err := allow(ctx, conn, query)
 			if err != nil {
 				return err
 			}
@@ -290,7 +293,14 @@ func (s *server) DoGetStatement(ctx context.Context, t flightsql.StatementQueryT
 						return ctx.Err()
 					}
 				}
-				return rdr.Err()
+				if err := rdr.Err(); err != nil || !readOnly {
+					return err
+				}
+				// The result is complete and nothing was written: the client needn't wait for
+				// COMMIT, which session runs next on the slot.
+				early = true
+				end()
+				return nil
 			})
 		})
 		err = inflight.finish(ctx, lq, err)
@@ -300,6 +310,7 @@ func (s *server) DoGetStatement(ctx context.Context, t flightsql.StatementQueryT
 		statements.record(ctx, query, start, rows, err)
 		switch {
 		case err == nil:
+		case early: // the client has the whole result; a failed COMMIT shows in the statement log
 		case started:
 			out <- flight.StreamChunk{Err: err}
 		default:
@@ -333,7 +344,7 @@ func (s *server) DoPutCommandStatementUpdate(ctx context.Context, cmd flightsql.
 // Through Quack the driver's RowsAffected is 0, so the count comes from the Count column
 // DuckDB returns for writes.
 func exec(ctx context.Context, conn *sql.Conn, q string) (int64, error) {
-	run, done, err := allow(ctx, conn, q)
+	run, done, _, err := allow(ctx, conn, q)
 	if err != nil {
 		return -1, err
 	}
@@ -368,7 +379,7 @@ func (s *server) resultSchema(ctx context.Context, query string) (*arrow.Schema,
 	// Never pinned: a wrapped statement that can't be a subquery fails, which would abort a pinned
 	// model's transaction. So the schema can't see tables the model's open transaction created.
 	err := s.session(ctx, "", func(conn *sql.Conn) error {
-		run, done, err := allow(ctx, conn, q) // checked as wrapped, since that is what runs
+		run, done, _, err := allow(ctx, conn, q) // checked as wrapped, since that is what runs
 		if err != nil {
 			return err
 		}

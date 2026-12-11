@@ -310,14 +310,15 @@ func (s authedStream) Context() context.Context { return s.ctx }
 //
 // It returns the connection q runs on, and a function to call once q is done: conn itself, or
 // for a statement that only reads catalog metadata, a private catalog holding just what the
-// caller may read (see catalog.go).
-func allow(ctx context.Context, conn *sql.Conn, q string) (*sql.Conn, func(), error) {
+// caller may read (see catalog.go). readOnly says the check found q writes nothing; it is false
+// for statements that aren't checked.
+func allow(ctx context.Context, conn *sql.Conn, q string) (run *sql.Conn, done func(), readOnly bool, err error) {
 	p := caller(ctx)
 	if p == nil {
-		return nil, nil, status.Error(codes.Unauthenticated, "missing or invalid token")
+		return nil, nil, false, status.Error(codes.Unauthenticated, "missing or invalid token")
 	}
 	if p.admin || pinned(conn) && txWord(q) != "" { // a pinned model's BEGIN, COMMIT or ROLLBACK (see pin.go)
-		return conn, func() {}, nil
+		return conn, func() {}, false, nil
 	}
 	var plan string
 	var snap uint64
@@ -326,19 +327,19 @@ func allow(ctx context.Context, conn *sql.Conn, q string) (*sql.Conn, func(), er
 	t := time.Now()
 	if c, ok := checks.get(key); ok && reuse {
 		if err := conn.QueryRowContext(ctx, snapshotSQL).Scan(&snap); err != nil {
-			return nil, nil, err
+			return nil, nil, false, err
 		}
 		if snap == c.snap {
 			stats.stage("check", time.Since(t))
-			return conn, func() {}, p.mayRead(c.reads)
+			return conn, func() {}, true, p.mayRead(c.reads)
 		}
 	}
-	if err := conn.QueryRowContext(ctx, "SELECT json_serialize_plan("+quote(q)+")::VARCHAR").Scan(&plan); err != nil {
-		return nil, nil, err
+	if err = conn.QueryRowContext(ctx, "SELECT json_serialize_plan("+quote(q)+")::VARCHAR").Scan(&plan); err != nil {
+		return nil, nil, false, err
 	}
 	reads, writes, catalog, err := tablesIn([]byte(plan))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	// Only lake reads ask for the snapshot, so connector statements don't depend on the lake's
 	// catalog database. Same transaction, so it is the snapshot q was just planned at.
@@ -348,19 +349,20 @@ func allow(ctx context.Context, conn *sql.Conn, q string) (*sql.Conn, func(), er
 	stats.stage("check", time.Since(t))
 	if catalog {
 		if len(reads)+len(writes) > 0 {
-			return nil, nil, status.Error(codes.PermissionDenied, "catalog metadata can't be combined with tables in one statement")
+			return nil, nil, false, status.Error(codes.PermissionDenied, "catalog metadata can't be combined with tables in one statement")
 		}
-		return privateCatalog(ctx, conn, p)
+		run, done, err = privateCatalog(ctx, conn, p)
+		return run, done, true, err
 	}
 	for _, w := range writes {
 		if !p.may(w, true) {
-			return nil, nil, status.Errorf(codes.PermissionDenied, "%s has no write grant on %s", p.name, dotted(w))
+			return nil, nil, false, status.Errorf(codes.PermissionDenied, "%s has no write grant on %s", p.name, dotted(w))
 		}
 	}
-	if err := p.mayRead(reads); err != nil {
-		return nil, nil, err
+	if err = p.mayRead(reads); err != nil {
+		return nil, nil, false, err
 	}
-	return conn, func() {}, nil
+	return conn, func() {}, len(writes) == 0, nil
 }
 
 func (p *principal) mayRead(reads [][]string) error {

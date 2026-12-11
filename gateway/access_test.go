@@ -43,7 +43,7 @@ func planner(t *testing.T) func(p *principal, q string) error {
 	t.Cleanup(func() { conn.Close() })
 	cleanConns.Store(conn, true)
 	return func(p *principal, q string) error {
-		_, done, err := allow(context.WithValue(context.Background(), principalKey{}, p), conn, q)
+		_, done, _, err := allow(context.WithValue(context.Background(), principalKey{}, p), conn, q)
 		if err == nil {
 			done()
 		}
@@ -55,7 +55,7 @@ func planner(t *testing.T) func(p *principal, q string) error {
 func catalogRows(t *testing.T, conn *sql.Conn, p *principal, q string) ([]string, error) {
 	t.Helper()
 	ctx := context.WithValue(context.Background(), principalKey{}, p)
-	run, done, err := allow(ctx, conn, q)
+	run, done, _, err := allow(ctx, conn, q)
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +288,7 @@ func TestCheckCache(t *testing.T) {
 	nobody := &principal{name: "nobody"}
 	check := func(p *principal, q string, want codes.Code) {
 		t.Helper()
-		_, done, err := allow(context.WithValue(context.Background(), principalKey{}, p), conn, q)
+		_, done, _, err := allow(context.WithValue(context.Background(), principalKey{}, p), conn, q)
 		if err == nil {
 			done()
 		}
@@ -301,6 +301,20 @@ func TestCheckCache(t *testing.T) {
 	check(nobody, q, codes.PermissionDenied) // a hit is still checked against the caller's grants
 	if _, ok := checks.get(sha256.Sum256([]byte(q))); !ok {
 		t.Fatal("a lake read was not cached")
+	}
+	// allow says whether the statement writes nothing, on a hit as on a miss (see DoGetStatement).
+	writer := &principal{name: "writer", grants: []grant{{schema: "sales", write: true}}}
+	for _, c := range []struct {
+		p    *principal
+		q    string
+		want bool
+	}{{reader, q, true}, {reader, "SELECT * FROM lake.sales.orders", true}, {writer, "INSERT INTO lake.sales.orders VALUES (1)", false}} {
+		_, done, ro, err := allow(context.WithValue(context.Background(), principalKey{}, c.p), conn, c.q)
+		if err != nil || ro != c.want {
+			t.Errorf("%q: readOnly %v, %v; want %v", c.q, ro, err, c.want)
+		} else {
+			done()
+		}
 	}
 
 	// The view now reads an ungranted table. At the same snapshot the cached tables are used (in
@@ -322,7 +336,7 @@ func TestCheckCache(t *testing.T) {
 
 	// Statements that read outside the lake, read catalog metadata or write are never cached.
 	for _, q := range []string{"SELECT * FROM tokens", "SELECT * FROM duckdb_tables()", "INSERT INTO lake.sales.orders VALUES (1)"} {
-		_, _, _ = allow(context.WithValue(context.Background(), principalKey{}, reader), conn, q)
+		_, _, _, _ = allow(context.WithValue(context.Background(), principalKey{}, reader), conn, q)
 		if _, ok := checks.get(sha256.Sum256([]byte(q))); ok {
 			t.Errorf("%q was cached", q)
 		}
