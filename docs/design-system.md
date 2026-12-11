@@ -158,3 +158,5 @@ ties it to the logs.
   …), which posts where the old form did. The top bar's **+ New** menu lists the same pages, filtered by permission.
 - Tabs are links (`?tab=`), so they work without script and survive the page's own refresh.
 - The account menu holds the theme, password, own tokens and Sign out.
+- `ui.tree(schemas, sources, manage, at)` is the Data explorer's catalog → schema → table tree, in `<details>`, with the
+  branch holding the current page open. Every Data page shows it beside its content.

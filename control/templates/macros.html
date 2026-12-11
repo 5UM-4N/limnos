@@ -12,3 +12,30 @@
   {%- for key, href, label in items %}<a href="{{ href }}"{% if key == current %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor -%}
 </nav>
 {%- endmacro %}
+
+{#- The Data explorer's tree: the lake's schemas and tables, then each source's. Plain links in <details>, so it works
+    without JavaScript; the branch holding the page shown is open. at: (catalog, schema, table), any part None. -#}
+{% macro tree(schemas, sources, manage, at=(None, None, None)) -%}
+<nav class="tree" aria-label="Catalogs">
+  <details{% if at[0] in (None, 'lake') %} open{% endif %}><summary><a href="/data/lake"{% if at[0] == 'lake' and not at[1] %} aria-current="page"{% endif %}>lake</a></summary>
+    {% for schema, tables in schemas | dictsort %}
+    <details{% if at[0] == 'lake' and at[1] == schema %} open{% endif %}><summary>{{ schema }}</summary><ul>
+      {% for t in tables %}<li><a href="/data/lake/{{ schema | urlencode }}/{{ t.table_name | urlencode }}"
+        {%- if at == ('lake', schema, t.table_name) %} aria-current="page"{% endif %}>{{ t.table_name }}</a>{% if t.kind == 'view' %} <small>view</small>{% endif %}</li>{% endfor %}
+    </ul></details>
+    {% else %}<p class="muted">No tables yet.</p>{% endfor %}
+  </details>
+  <p class="tree-group">Sources</p>
+  {% for s in sources %}
+  <details{% if at[0] == s.name %} open{% endif %}><summary><a href="/data/{{ s.name | urlencode }}"{% if at[0] == s.name and not at[1] %} aria-current="page"{% endif %}>{{ s.name }}</a></summary>
+    {% for schema, tables in s.tables | groupby('schema') %}
+    <details{% if at[0] == s.name and at[1] == schema %} open{% endif %}><summary>{{ schema }}</summary><ul>
+      {% for t in tables %}<li><a href="/data/{{ s.name | urlencode }}/{{ schema | urlencode }}/{{ t.name | urlencode }}"
+        {%- if at == (s.name, schema, t.name) %} aria-current="page"{% endif %}>{{ t.name }}</a></li>{% endfor %}
+    </ul></details>
+    {% else %}<p class="muted">{{ 'No tables mounted.' if s.readable else 'You can’t read this source.' }}</p>{% endfor %}
+  </details>
+  {% else %}<p class="muted">No sources yet.</p>{% endfor %}
+  {% if manage %}<a class="tree-add" href="/connectors/new">+ Add source</a>{% endif %}
+</nav>
+{%- endmacro %}

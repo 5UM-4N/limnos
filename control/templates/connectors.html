@@ -15,7 +15,7 @@ mounted read-only on every worker as a catalog of the same name, so a role you l
 <a href="/roles">Roles</a> page) can query it, join it with lake tables or copy it into the lake, through the coordinator. Use <strong>Tables</strong>
 to see what its login can read and pick what to mount; the workers pick up the tables picked, or added in PostgreSQL, within half a minute.
 They attach a connector only when they start, though: restart them after adding one, or changing where or as whom it connects. The
-<a href="/catalog">Sources</a> page shows what they have mounted. Other types, and destinations, are kept here but not mounted yet.</p>
+<a href="/data">Data explorer</a> shows what they have mounted. Other types, and destinations, are kept here but not mounted yet.</p>
 {% if not key_set %}
 <p class="error" role="alert">CONNECTOR_KEY isn't set on the control plane, so connectors can be saved only without passwords or keys.</p>
 {% endif %}

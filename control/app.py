@@ -1483,13 +1483,12 @@ def delete_connector(request: Request, conn: DB, cid: int, user=need("connectors
     return done(request, "/connectors", ok=True)
 
 
-@app.get("/catalog")
-def catalog(request: Request, conn: DB, user=need("view")):
+def sources_for(conn, user):
     """The data sources outside the lake, for finding what exists and whom to ask for access. Everyone sees each
     source's name, state and the roles that may read it; only those who may read it, or manage connectors, see its
     tables and columns. Where it connects to and how is never shown here."""
     sources = conn.execute(
-        "SELECT c.name, c.type, c.enabled, c.tables IS NOT NULL AS picked, c.checked_at, c.check_error, c.updated_at, "
+        "SELECT c.id, c.name, c.type, c.enabled, c.tables IS NOT NULL AS picked, c.checked_at, c.check_error, c.updated_at, "
         "coalesce(array_agg(g.role ORDER BY g.role) FILTER (WHERE g.role IS NOT NULL), '{}') AS roles "
         "FROM control.connectors c LEFT JOIN control.connector_grants g ON g.connector = c.name "
         "WHERE c.role = 'source' GROUP BY c.id ORDER BY c.name").fetchall()
@@ -1519,8 +1518,7 @@ def catalog(request: Request, conn: DB, user=need("view")):
             del s["checked_at"], s["check_error"]
             if s["mount"]:
                 s["mount"] = {**s["mount"], "error": None}
-    return page(request, "catalog.html", user, sources=sources, error=error if manage else error and "unavailable",
-                manage=manage)
+    return {"sources": sources, "error": error if manage else error and "unavailable", "manage": manage}
 
 
 RUNS = ("SELECT r.id, r.status, r.queued_at, r.started_at, r.finished_at, r.worker, r.requested_by, r.retry_of, "
@@ -1601,8 +1599,9 @@ def manifest_graph(prefix):
         name = f"{n['source_name']}.{n['name']}" if kind == "source" else n["name"]
         table = (n.get("config") or {}).get("materialized") not in ("view", "ephemeral") and n.get("database") == "lake"
         boxes.append({"uid": uid, "kind": kind, "x": at[uid][0], "y": at[uid][1], "tests": tested.get(uid, []),
+                      "parents": parents[uid], "name": name,
                       "label": name if len(name) <= 22 else name[:21] + "…",  # what fits in a box at 12px mono
-                      "href": f"/lake/{quote(n['schema'], safe='')}/{quote(n.get('identifier') or n.get('alias') or n['name'], safe='')}"
+                      "href": f"/data/lake/{quote(n['schema'], safe='')}/{quote(n.get('identifier') or n.get('alias') or n['name'], safe='')}"
                               if table else None})
     # shortcut: an edge that skips a column runs straight behind boxes in between; route around them if that misleads
     edges = [f"M{at[p][0] + NODE_W} {at[p][1] + NODE_H / 2} C{at[p][0] + NODE_W + COL_GAP / 2} {at[p][1] + NODE_H / 2} "
@@ -1691,38 +1690,169 @@ def lake_tables():
 
 
 @app.get("/lake")
-def lake(request: Request, user=need("view")):
-    try:
-        tables, error = lake_tables(), None
-    except Exception as e:
-        tables, error = [], str(e).splitlines()[0]
-    return page(request, "lake.html", user, tables=tables, error=error)
+def lake():
+    return RedirectResponse("/data/lake", 307)  # the Data page replaced Lake; old links and bookmarks still land
 
 
 @app.get("/lake/{schema}/{table}")
-def lake_table(request: Request, schema: str, table: str, user=need("view")):
+def lake_table(schema: str, table: str):
+    return RedirectResponse(f"/data/lake/{quote(schema, safe='')}/{quote(table, safe='')}?tab=history", 307)
+
+
+@app.get("/catalog")
+def catalog():
+    return RedirectResponse("/data", 307)
+
+
+# ---------- Data: the lake and the sources as one catalog → schema → table tree ----------
+
+def lake_grants(conn, user):
+    """What the user may read in the lake, as the coordinator decides it: None for everything (a platform admin skips
+    grant checks there too), else (schema, table) pairs in lower case, with table None for a whole schema."""
+    if "platform.admin" in user["perms"]:
+        return None
+    return {(r["s"], r["t"]) for r in conn.execute(
+        "SELECT DISTINCT lower(g.schema_name) AS s, lower(g.table_name) AS t FROM control.user_roles ur "
+        "JOIN control.data_grants g ON g.role = ur.role WHERE ur.user_id = %s", [user["id"]]).fetchall()}
+
+
+def may_read(grants, schema, table):
+    return grants is None or (schema.lower(), None) in grants or (schema.lower(), table.lower()) in grants
+
+
+def explorer(conn, user):
+    """The tree: every lake table and view by name, as the Lake page listed them; columns only of what the user may
+    read; and the sources as sources_for() shows them. Also a flat list of every column shown, for ⌘K."""
     try:
-        if not any((t["schema_name"], t["table_name"], t["kind"]) == (schema, table, "table") for t in lake_tables()):
-            raise HTTPException(404, "No such table in the lake")
-        # A snapshot's changes name the table as schema.table when it is created and by its DuckLake
-        # table id afterwards; the id comes from the catalog's metadata tables.
-        snapshots = lake_query(f"""
-            WITH t AS (
-                SELECT t.table_id::VARCHAR AS id
-                FROM __ducklake_metadata_lake.ducklake_table t
-                JOIN __ducklake_metadata_lake.ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
-                WHERE s.schema_name = {lit(schema)} AND t.table_name = {lit(table)} AND t.end_snapshot IS NULL)
-            SELECT snapshot_id, snapshot_time, changes FROM lake.snapshots()
-            WHERE list_has_any(flatten(map_values(changes)), [{lit(f'{schema}.{table}')}, (SELECT id FROM t)])
-            ORDER BY snapshot_id DESC""")
-        error = None
-    except HTTPException:
-        raise
+        tables, lake_error = lake_tables(), None
     except Exception as e:
-        snapshots, error = [], str(e).splitlines()[0]
-    for s in snapshots:
-        s["changes"] = dict(s["changes"])
-    return page(request, "table.html", user, schema=schema, table=table, snapshots=snapshots, error=error)
+        tables, lake_error = [], str(e).splitlines()[0]
+    grants, lake_columns = lake_grants(conn, user), {}
+    for t in tables:
+        t["readable"] = may_read(grants, t["schema_name"], t["table_name"])
+    if any(t["readable"] for t in tables):
+        try:
+            # shortcut: reads every lake column and drops the unreadable ones here; filter in SQL if lakes grow large
+            for c in lake_query("SELECT schema_name AS s, table_name AS t, column_name, data_type FROM duckdb_columns() "
+                                "WHERE database_name = 'lake' ORDER BY 1, 2, column_index"):
+                if may_read(grants, c["s"], c["t"]):
+                    lake_columns.setdefault((c["s"], c["t"]), []).append(c)
+        except Exception as e:
+            lake_error = str(e).splitlines()[0]
+    for t in tables:
+        t["columns"] = lake_columns.get((t["schema_name"], t["table_name"]), [])
+    found = sources_for(conn, user)
+    schemas = {}
+    for t in tables:
+        schemas.setdefault(t["schema_name"], []).append(t)
+    columns = [{"catalog": "lake", "schema": t["schema_name"], "table": t["table_name"], "column": c["column_name"],
+                "type": c["data_type"]} for t in tables for c in t["columns"]]
+    columns += [{"catalog": s["name"], "schema": t["schema"], "table": t["name"], "column": c["column_name"],
+                 "type": c["data_type"]} for s in found["sources"] for t in s["tables"] for c in t["columns"]]
+    return {"tables": tables, "schemas": schemas, "lake_error": lake_error, "columns": columns, **found}
+
+
+@app.get("/data")
+def data(request: Request, conn: DB, user=need("view")):
+    return page(request, "data.html", user, current=None, **explorer(conn, user))
+
+
+@app.get("/data/{catalog}")
+def data_catalog(request: Request, conn: DB, catalog: str, user=need("view")):
+    tree = explorer(conn, user)
+    if catalog != "lake" and catalog not in {s["name"] for s in tree["sources"]}:
+        raise HTTPException(404, "No such catalog")
+    return page(request, "data.html", user, current=catalog, **tree)
+
+
+TABLE_TABS = ("columns", "preview", "history", "permissions", "lineage")
+PREVIEW_ROWS = 100
+
+
+@app.get("/data/{catalog}/{schema}/{table}")
+def data_table(request: Request, conn: DB, catalog: str, schema: str, table: str, user=need("view")):
+    """One table or view, in tabs. Preview runs as the signed-in user, so it shows what their grants allow and no more;
+    lineage comes from the manifest of the latest run that built it, for those who may see that run's artifacts."""
+    tree = explorer(conn, user)
+    source = None
+    if catalog == "lake":
+        found = next((t for t in tree["tables"] if (t["schema_name"], t["table_name"]) == (schema, table)), None)
+        if not found:
+            raise HTTPException(404, "No such table in the lake")
+        kind, readable, columns = found["kind"], found["readable"], found["columns"]
+    else:
+        source = next((s for s in tree["sources"] if s["name"] == catalog), None)
+        found = source and next((t for t in source["tables"] if (t["schema"], t["name"]) == (schema, table)), None)
+        if not found:  # a source's tables show only to those who may read it, so unknown and unreadable look alike
+            raise HTTPException(404, "No such table in this source, or you can't read it")
+        kind, readable, columns = "table", True, found["columns"]
+    tab = request.query_params.get("tab")
+    tab = tab if tab in TABLE_TABS else "columns"
+    out = {"catalog": catalog, "schema": schema, "table": table, "kind": kind, "readable": readable, "columns": columns,
+           "tab": tab, "snapshots": [], "error": None, "preview": None, "preview_error": None, "lineage": None,
+           "lineage_error": None}
+    if catalog == "lake" and kind == "table":
+        try:
+            # A snapshot's changes name the table as schema.table when it is created and by its DuckLake
+            # table id afterwards; the id comes from the catalog's metadata tables.
+            out["snapshots"] = lake_query(f"""
+                WITH t AS (
+                    SELECT t.table_id::VARCHAR AS id
+                    FROM __ducklake_metadata_lake.ducklake_table t
+                    JOIN __ducklake_metadata_lake.ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
+                    WHERE s.schema_name = {lit(schema)} AND t.table_name = {lit(table)} AND t.end_snapshot IS NULL)
+                SELECT snapshot_id, snapshot_time, changes FROM lake.snapshots()
+                WHERE list_has_any(flatten(map_values(changes)), [{lit(f'{schema}.{table}')}, (SELECT id FROM t)])
+                ORDER BY snapshot_id DESC""")
+        except Exception as e:
+            out["error"] = str(e).splitlines()[0]
+        for s in out["snapshots"]:
+            s["changes"] = dict(s["changes"])
+    if catalog == "lake":
+        out["grants"] = conn.execute(
+            "SELECT role, table_name, privilege FROM control.data_grants WHERE lower(schema_name) = lower(%s) "
+            "AND (table_name IS NULL OR lower(table_name) = lower(%s)) ORDER BY role, table_name NULLS FIRST",
+            [schema, table]).fetchall()
+    else:
+        out["grants"] = [{"role": r, "table_name": None, "privilege": "read"} for r in source["roles"]]
+    if tab == "preview":
+        if "sql.run" not in user["perms"]:
+            out["preview_error"] = "Previewing runs SQL as you, which needs a role with Run SQL."
+        else:
+            name = ".".join('"' + p.replace('"', '""') + '"' for p in (catalog, schema, table))
+            try:
+                cols, rows, _ = run_query(session_token(conn, request, user), f"SELECT * FROM {name} LIMIT {PREVIEW_ROWS}")
+                out["preview"] = {"columns": cols, "rows": rows}
+            except Exception as e:
+                out["preview_error"] = str(e).splitlines()[0]
+    if tab == "lineage" and catalog == "lake":
+        out["lineage"], out["lineage_error"] = table_lineage(conn, user, schema, table)
+    return page(request, "data_table.html", user, **out, **{k: tree[k] for k in ("schemas", "sources", "manage")})
+
+
+def table_lineage(conn, user, schema, table):
+    """What the table is built from and what is built from it, from the manifest of the latest finished run, of any
+    project whose run artifacts the user may see, that built it. (None, None) when no such run built it."""
+    href = f"/data/lake/{quote(schema, safe='')}/{quote(table, safe='')}"
+    for r in conn.execute("SELECT DISTINCT ON (r.project_id) r.id, r.project_id, r.artifact_prefix, r.finished_at, "
+                          "p.name AS project, p.target_schema FROM control.runs r JOIN control.projects p ON p.id = r.project_id "
+                          "WHERE r.status IN ('success', 'failed') AND 'manifest.json' = ANY (r.artifacts) "
+                          "ORDER BY r.project_id, r.id DESC").fetchall():
+        if user["kind"] == "service" and user["project_id"] != r["project_id"]:
+            continue
+        if not sees_project(conn, user, r["target_schema"]):
+            continue
+        try:
+            graph = manifest_graph(r["artifact_prefix"])
+        except (OSError, ValueError, KeyError) as e:
+            return None, f"run #{r['id']}: " + (str(e).splitlines()[0] if str(e) else type(e).__name__)
+        boxes = {b["uid"]: b for b in graph["boxes"]}
+        me = next((b for b in graph["boxes"] if b["href"] == href), None)
+        if me:
+            return {"run": r["id"], "project": r["project"], "finished_at": r["finished_at"], "node": me["name"],
+                    "upstream": [boxes[p] for p in me["parents"]],
+                    "downstream": [b for b in graph["boxes"] if me["uid"] in b["parents"]]}, None
+    return None, None
 
 
 # ---------- the Queries page: SQL as the signed-in user ----------
@@ -1801,13 +1931,13 @@ def queries_page(request, conn, user, sql="", result=None, error=None, notice=No
 
 
 @app.get("/queries")
-def queries(request: Request, conn: DB, saved: int | None = None, user=need("sql.run")):
-    """With ?saved=<id>, one of the user's saved statements is put in the editor."""
+def queries(request: Request, conn: DB, saved: int | None = None, sql: str = "", user=need("sql.run")):
+    """With ?saved=<id>, one of the user's saved statements is put in the editor; with ?sql=, that text (not run)."""
     row = saved and conn.execute("SELECT sql FROM control.saved_queries WHERE id = %s AND user_id = %s",
                                  [saved, user["id"]]).fetchone()
     if saved and not row:
         raise HTTPException(404, "No such saved query")
-    return queries_page(request, conn, user, sql=row["sql"] if row else "")
+    return queries_page(request, conn, user, sql=row["sql"] if row else sql[:10000])
 
 
 @app.post("/queries")
