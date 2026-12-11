@@ -28,10 +28,11 @@ kubectl create namespace limnos-shadow
 
 ```bash
 helm install limnos ./limnos-<new>.tgz -n limnos-shadow -f shadow-values.yaml \
-  --set quack.replicas=0,gateway.replicas=0,worker.autoscaling.enabled=false,worker.replicas=0,control.replicas=0 --wait
+  --set quack.replicas=0,gateway.replicas=0,worker.autoscaling.enabled=false,worker.replicas=0,control.replicas=0 \
+  --set control.lakeMaintenanceHours=0 --wait
 ```
 
-`shadow-values.yaml` is your production values with one change: `postgresql` points at an empty database of its own. Use a scratch database on your PostgreSQL server, or `postgresql.enabled: true` for a bundled one. Keep `s3` and its keys, so the shadow finds the backup and the lake files.
+`shadow-values.yaml` is your production values with one change: `postgresql` points at an empty database of its own. `control.lakeMaintenanceHours=0` keeps the shadow's control plane from running DuckLake maintenance (see below). Use a scratch database on your PostgreSQL server, or `postgresql.enabled: true` for a bundled one. Keep `s3` and its keys, so the shadow finds the backup and the lake files.
 
 ```bash
 kubectl -n limnos-shadow create job --from=cronjob/limnos-restore restore-copy && kubectl -n limnos-shadow wait --for=condition=complete job/restore-copy --timeout 10m
@@ -47,7 +48,7 @@ Then check it the way you use Limnos. Run your usual queries through its edge (`
 Mind what the shadow shares with production:
 
 - **It writes to the production bucket.** Tables it creates or changes add files under `data/`, which production's catalog never references. They are harmless, and DuckLake's orphan-file cleanup in production removes them.
-- **Never run DuckLake maintenance in the shadow** (`ducklake_expire_snapshots`, `ducklake_cleanup_old_files`, compaction). Its catalog would delete files that production still reads. If your bucket supports it, give the shadow keys that can't delete.
+- **Never run DuckLake maintenance in the shadow** (`ducklake_expire_snapshots`, `ducklake_cleanup_old_files`, compaction). Its catalog would delete files that production still reads. The control plane runs it on its own after dbt runs unless `control.lakeMaintenanceHours` is `0`, as in the install above. If your bucket supports it, give the shadow keys that can't delete.
 - Its backup CronJob also writes to the production bucket, so delete the shadow when you are done:
 
 ```bash

@@ -417,10 +417,54 @@ def scheduler():
             time.sleep(10)
 
 
+MAINTENANCE_HOURS = float(env.get("LAKE_MAINTENANCE_HOURS") or 24)  # 0: never
+SNAPSHOT_DAYS = int(env.get("LAKE_SNAPSHOT_DAYS") or 7)
+# DuckLake maintenance, in order. Files expired snapshots or merges leave go only once a day old, so a reader
+# still on an older snapshot, or a write still adding files, keeps them.
+MAINTENANCE = [
+    ("merge_adjacent_files", "CALL ducklake_merge_adjacent_files('lake')"),
+    ("expire_snapshots", "CALL ducklake_expire_snapshots('lake', older_than => now() - INTERVAL '{days} days')"),
+    ("cleanup_old_files", "CALL ducklake_cleanup_old_files('lake', older_than => now() - INTERVAL '1 day')"),
+    ("delete_orphaned_files", "CALL ducklake_delete_orphaned_files('lake', older_than => now() - INTERVAL '1 day')"),
+]
+MAINTENANCE_DUE = """
+SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM control.runs WHERE status = 'running')
+  AND EXISTS (SELECT 1 FROM control.runs WHERE status = 'success' AND finished_at > coalesce(
+      (SELECT max(at) FROM control.audit_log WHERE action = 'lake.maintenance'), '-infinity'))
+  AND coalesce((SELECT max(at) FROM control.audit_log WHERE action = 'lake.maintenance'), '-infinity')
+      < now() - make_interval(secs => %s)
+"""
+
+
+def maintain():
+    """Compact the lake and drop what old snapshots hold, once a dbt run has written since the last time and none
+    is running, at most every MAINTENANCE_HOURS. One control plane at a time; the audit log records each pass."""
+    while True:
+        time.sleep(60)
+        try:
+            with connect() as conn, conn.transaction():
+                if not conn.execute("SELECT pg_try_advisory_xact_lock(hashtext('limnos.maintenance')) AS ok").fetchone()["ok"]:
+                    continue
+                if not conn.execute(MAINTENANCE_DUE, [MAINTENANCE_HOURS * 3600]).fetchone():
+                    continue
+                started, failed = time.monotonic(), {}
+                for step, sql in MAINTENANCE:
+                    try:
+                        lake_query(sql.format(days=SNAPSHOT_DAYS))
+                    except Exception as e:  # a write that raced a merge fails it; the next pass tries again
+                        failed[step] = str(e)[:500]
+                audit(conn, "system", "lake.maintenance", "lake",
+                      seconds=round(time.monotonic() - started, 1), **({"failed": failed} if failed else {}))
+        except Exception:
+            traceback.print_exc()
+
+
 @asynccontextmanager
 async def lifespan(_):
     setup()
     threading.Thread(target=scheduler, daemon=True).start()
+    if MAINTENANCE_HOURS > 0:
+        threading.Thread(target=maintain, daemon=True).start()
     yield
 
 
