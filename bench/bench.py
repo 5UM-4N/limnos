@@ -157,8 +157,8 @@ def split_sessions(level, replicas):
 
 def cmd_tpch_load(a):
     t0 = time.time()
-    times = run_client(1, "tpch_load", "--sf", a.sf)
-    print(f"loaded TPC-H SF {a.sf} into lake.tpch in {time.time() - t0:.0f}s: {json.dumps(times)}")
+    times = run_client(1, "tpch_load", "--sf", a.sf, "--layout", a.layout)
+    print(f"loaded TPC-H SF {a.sf} ({a.layout}) into lake.tpch in {time.time() - t0:.0f}s: {json.dumps(times)}")
 
 
 def cmd_tpch(a):
@@ -269,6 +269,7 @@ if __name__ == "__main__":
     sub.choices["sessions"].add_argument("--step", type=int, default=64)
     sub.choices["sessions"].add_argument("--max", type=int, default=1024)
     sub.choices["tpch-load"].add_argument("--sf", type=float, default=1)
+    sub.choices["tpch-load"].add_argument("--layout", choices=["plain", "sorted"], default="plain")
     sub.choices["tpch"].add_argument("--runs", type=int, default=20)
     sub.choices["dashboard"].add_argument("--levels", default="1,8,32")
     sub.choices["dashboard"].add_argument("--duration", type=float, default=30)
