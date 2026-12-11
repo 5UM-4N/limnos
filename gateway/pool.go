@@ -6,7 +6,9 @@
 // their turn, in order, for up to wait.
 //
 // Each query goes to the server with the fewest pinned dbt models (see pin.go), then the most free
-// slots, so load spreads and a busy server gets new work last. Long statements (see runs) and
+// slots, then the least working memory, so load spreads and a busy server gets new work last.
+// Free slots count only this gateway's statements; working memory, from check, also shows what
+// other gateways run there. Long statements (see runs) and
 // pinned models together hold at most one fewer slots than a server has, so short statements,
 // such as dashboards', never wait behind them all. Only servers that answer, run the
 // gateway's DuckDB version and have the lake attached are in rotation. A server the gateway can't reach leaves rotation until check finds it back;
@@ -37,6 +39,7 @@ type quackServer struct {
 	down    bool
 	pins    int            // dbt models pinned to it now
 	long    int            // long statements running on it now
+	working int64          // memory its running statements use, without caches; from check
 	models  int64          // dbt models pinned to it since the gateway started
 	figures map[string]any // its version, limits and memory in use, or why it can't be reached; from check
 }
@@ -146,7 +149,8 @@ func (p *pool) take(u use) *slot {
 			continue
 		}
 		if !srv.down && len(srv.free) > 0 && (best == nil || srv.pins < best.pins ||
-			srv.pins == best.pins && len(srv.free) > len(best.free)) {
+			srv.pins == best.pins && (len(srv.free) > len(best.free) ||
+				len(srv.free) == len(best.free) && srv.working < best.working)) {
 			best = srv
 		}
 	}
@@ -368,6 +372,9 @@ func (p *pool) check(ctx context.Context) {
 		}
 		p.mu.Lock()
 		srv.figures = fig
+		if w, ok := fig["working_bytes"].(int64); ok {
+			srv.working = w
+		}
 		p.checked = true
 		p.mu.Unlock()
 		p.setDown(srv, err != nil, err)
@@ -384,17 +391,20 @@ func (s *slot) probe(ctx context.Context) (map[string]any, error) {
 	}
 	defer disconnect(conn)
 	var version, limit string
-	var threads, memory, spill int64
+	var threads, memory, working, spill int64
 	var lake bool
 	err = conn.QueryRowContext(ctx, "SELECT version(), current_setting('memory_limit'), current_setting('threads')::BIGINT, "+
 		"(SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory()), "+
+		// what running statements use: the file and metadata caches fill memory on an idle server too
+		"(SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory() WHERE tag NOT IN ('EXTERNAL_FILE_CACHE', 'OBJECT_CACHE')), "+
 		"(SELECT coalesce(sum(temporary_storage_bytes), 0)::BIGINT FROM duckdb_memory()), "+
 		"EXISTS (SELECT 1 FROM duckdb_databases() WHERE database_name = 'lake')").
-		Scan(&version, &limit, &threads, &memory, &spill, &lake)
+		Scan(&version, &limit, &threads, &memory, &working, &spill, &lake)
 	if err != nil {
 		return map[string]any{"error": err.Error()}, err
 	}
-	fig := map[string]any{"version": version, "memory_limit": limit, "threads": threads, "memory_bytes": memory, "spill_bytes": spill}
+	fig := map[string]any{"version": version, "memory_limit": limit, "threads": threads, "memory_bytes": memory,
+		"working_bytes": working, "spill_bytes": spill}
 	// A model must see what the models before it wrote, wherever they ran: only the lake is shared.
 	switch {
 	case !lake:

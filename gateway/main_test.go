@@ -158,6 +158,26 @@ func TestRunsClassify(t *testing.T) {
 	}
 }
 
+// With pins and free slots equal, the server whose running statements use less memory wins.
+func TestPoolPrefersLessWorking(t *testing.T) {
+	none := func() (*sql.DB, error) { return nil, nil }
+	a, b := &quackServer{uri: "a", slots: 2, open: none}, &quackServer{uri: "b", slots: 2, open: none}
+	p := newPool([]*quackServer{a, b}, time.Second)
+	a.working, b.working = 900<<20, 100<<20
+	ctx := context.Background()
+	var got []string
+	for range 4 {
+		s, err := p.acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, s.srv.uri)
+	}
+	if strings.Join(got, "") != "baba" {
+		t.Fatalf("placement %v, want b first, then free slots deciding", got)
+	}
+}
+
 // A live statement is listed until it finishes. A kill cancels its context and becomes its
 // error, naming who killed it; a statement that ends by itself keeps its own outcome.
 func TestLiveKill(t *testing.T) {
