@@ -144,6 +144,11 @@ control:
   adminUser: admin
   # Days the gateways' statement log is kept (the Queries page's history).
   statementLogDays: 30
+  # DuckLake maintenance: after a dbt run, once none is running and at most this often, the control plane
+  # merges small files, expires snapshots older than snapshotDays (time travel goes back that far) and deletes
+  # files nothing references. 0 turns it off; always 0 in a shadow install (see docs/upgrade.md).
+  lakeMaintenanceHours: 24
+  snapshotDays: 7
   # Single sign-on through an OpenID Connect provider, beside local sign-in; off while issuer is empty.
   # Register https://<edge host>/login/sso/callback with the provider, and put the client secret in a
   # Secret you create, under the key client-secret, named by existingSecret.
