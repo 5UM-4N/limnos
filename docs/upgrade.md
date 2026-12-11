@@ -71,7 +71,7 @@ Every component rolls without stopping the service. `make kind-upgrade-test` tes
 - **The control plane and the edge** are Deployments with one replica by default, so the admin panel is briefly unavailable. Raise `control.replicas` and `edge.replicas` to avoid that.
 - **PostgreSQL** (bundled) is only restarted when its own settings change. A chart version change alone doesn't touch it.
 
-If the upgrade goes wrong, roll back with `helm rollback limnos -n limnos`. If the new version had already migrated the catalog, also restore the step 1 backup with the restore CronJob, as described in the README's backup section.
+If the upgrade goes wrong, roll back with `helm rollback limnos -n limnos`. If the new version had already migrated the catalog, also restore the step 1 backup with the restore CronJob, as described in [Operations](operations.md#on-kubernetes).
 
 ### From chart 0.1.0
 

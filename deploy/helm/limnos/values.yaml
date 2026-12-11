@@ -94,7 +94,7 @@ gateway:
   # Queries one gateway runs at once on each Quack server; more wait in line (up to 30s, then
   # "gateway busy"). A server can so run up to this many times the pool's gateways at once.
   maxConcurrentQueries: 4
-  # Results of statements sent with an x-limnos-cache header (see the README), kept in each
+  # Results of statements sent with an x-limnos-cache header (see docs/gateway.md), kept in each
   # gateway's memory up to this many MiB; 0 turns the result cache off.
   resultCacheMB: 64
   # Keep cached results in Redis instead, shared by every gateway: the name of a Secret whose
@@ -259,7 +259,7 @@ networkPolicy:
 
 # PgBouncer in front of PostgreSQL, for when many workers and gateways would open too many
 # connections. Off by default. Transaction pooling works with every component, Quack's DuckLake
-# catalog included (see the README).
+# catalog included (see docs/kubernetes.md).
 pgbouncer:
   enabled: false
   image: ghcr.io/cloudnative-pg/pgbouncer:1.26.1-trixie

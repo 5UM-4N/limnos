@@ -55,7 +55,7 @@ def git(repo, *args):
 base = Path(tempfile.mkdtemp())
 repo = base / "shop"
 shutil.copytree("/examples/shop", repo)
-# A table with a DuckLake layout, as a large model would set it (see the README's "Partitioning and sort order").
+# A table with a DuckLake layout, as a large model would set it (see "Partitioning and sort order" in docs/dbt.md).
 (repo / "models" / "orders_by_date.sql").write_text(
     "{{ config(materialized='table', partitioned_by='year(ordered_at)', sorted_by='ordered_at') }}\n"
     "select * from {{ ref('stg_orders') }}\n")

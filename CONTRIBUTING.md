@@ -95,7 +95,7 @@ Run the checks that cover what you changed. The `make` targets run in containers
 | `make kind-netpol-test` | The chart's network policies (after `kind-smoke`) | kind cluster | no |
 | `make kind-distributed-test`, `kind-upgrade-test`, `kind-shadow-test`, `kind-autoscale-test`, `kind-pgbouncer-test`, `kind-external-test`, `kind-exit-test` | Distributed dbt, a rolling upgrade under load, restore to a shadow copy, autoscaling, PgBouncer, an external PostgreSQL and bucket, and a timed install, all on kind | kind, helm, kubectl | no |
 
-The kind targets create a cluster named `limnos-dev` with its own kubeconfig in `~/.kube/`, so your current `kubectl` context is left alone. Delete it with `make kind-down`. Set `KIND_CLUSTER` and `KIND_TAG` to keep two checkouts apart. The README describes each suite in more detail.
+The kind targets create a cluster named `limnos-dev` with its own kubeconfig in `~/.kube/`, so your current `kubectl` context is left alone. Delete it with `make kind-down`. Set `KIND_CLUSTER` and `KIND_TAG` to keep two checkouts apart. [docs/testing.md](docs/testing.md) describes each suite in more detail.
 
 If you change the Helm chart or anything the Kubernetes deployment depends on, run `make kind-smoke` before asking for review, and say in the pull request which other kind tests you ran.
 
