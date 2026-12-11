@@ -131,7 +131,7 @@ def tpch_local(path=":memory:", **config):
 
 
 # --layout sorted: the large tables' DuckLake partitioning and sort order, as a dbt model would set them with
-# partitioned_by and sorted_by (see dbt-limnos/README.md).
+# partitioned_by and sorted_by (see docs/dbt.md).
 SORTED = {"lineitem": ("year(l_shipdate)", "l_shipdate"), "orders": ("year(o_orderdate)", "o_orderdate")}
 
 
