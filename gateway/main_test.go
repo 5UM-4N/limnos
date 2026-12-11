@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"strings"
@@ -175,6 +176,41 @@ func TestPoolPrefersLessWorking(t *testing.T) {
 	}
 	if strings.Join(got, "") != "baba" {
 		t.Fatalf("placement %v, want b first, then free slots deciding", got)
+	}
+}
+
+// A statement goes to the server that last read its tables while at least half that server's
+// slots are free, then like any other; a server out of rotation is never preferred.
+func TestPoolWarm(t *testing.T) {
+	none := func() (*sql.DB, error) { return nil, nil }
+	a, b := &quackServer{uri: "a", slots: 4, open: none}, &quackServer{uri: "b", slots: 4, open: none}
+	p := newPool([]*quackServer{a, b}, time.Second)
+	ctx := context.Background()
+	var got []string
+	for range 4 {
+		s, err := p.acquireNear(ctx, useShort, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, s.srv.uri)
+	}
+	if strings.Join(got, "") != "bbba" {
+		t.Fatalf("placement %v, want b while half free, then a", got)
+	}
+	p.setDown(b, true, errors.New("gone"))
+	if s, _ := p.acquireNear(ctx, useShort, b); s == nil || s.srv != a {
+		t.Fatal("a server out of rotation was preferred")
+	}
+
+	// Warmth is per table, so another statement over the same table finds the same server.
+	clear(checks.m)
+	t.Cleanup(func() { clear(checks.m); clear(warm.m) })
+	q1, q2, q3 := sha256.Sum256([]byte("one")), sha256.Sum256([]byte("two")), sha256.Sum256([]byte("three"))
+	checks.put(q1, checked{1, [][]string{{"lake", "sales", "orders"}}})
+	checks.put(q2, checked{1, [][]string{{"lake", "crm", "regions"}, {"lake", "sales", "orders"}}})
+	ranOn(q1, b)
+	if warmFor(q2) != b || warmFor(q3) != nil {
+		t.Fatal("warmth didn't follow the table")
 	}
 }
 

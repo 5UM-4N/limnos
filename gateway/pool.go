@@ -8,7 +8,9 @@
 // Each query goes to the server with the fewest pinned dbt models (see pin.go), then the most free
 // slots, then the least working memory, so load spreads and a busy server gets new work last.
 // Free slots count only this gateway's statements; working memory, from check, also shows what
-// other gateways run there. Long statements (see runs) and
+// other gateways run there. A statement over lake tables another statement read recently goes
+// back to that server while at least half its slots are free, so its file cache stays warm (see
+// warm); busier, it is placed like any other. Long statements (see runs) and
 // pinned models together hold at most one fewer slots than a server has, so short statements,
 // such as dashboards', never wait behind them all. Only servers that answer, run the
 // gateway's DuckDB version and have the lake attached are in rotation. A server the gateway can't reach leaves rotation until check finds it back;
@@ -17,6 +19,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
@@ -63,8 +66,9 @@ const (
 )
 
 type waiter struct {
-	ch chan *slot
-	u  use
+	ch   chan *slot
+	u    use
+	near *quackServer // see take
 }
 
 type pool struct {
@@ -116,6 +120,35 @@ func newPool(servers []*quackServer, wait time.Duration) *pool {
 	return p
 }
 
+// warm remembers which server last ran a statement over each lake table, by table name, so the
+// next statement over that table can go where its files are likely in DuckDB's file cache. Each
+// gateway keeps its own.
+var warm = keyed[*quackServer]{m: map[[32]byte]*quackServer{}}
+
+// warmFor returns the server that last read one of the tables statement key reads, as the grant
+// check cache knows them, or nil.
+func warmFor(key [32]byte) *quackServer {
+	c, ok := checks.get(key)
+	if !ok {
+		return nil
+	}
+	for _, r := range c.reads {
+		if srv, ok := warm.get(sha256.Sum256([]byte(dotted(r)))); ok {
+			return srv
+		}
+	}
+	return nil
+}
+
+// ranOn notes srv as warm for the tables statement key reads.
+func ranOn(key [32]byte, srv *quackServer) {
+	if c, ok := checks.get(key); ok {
+		for _, r := range c.reads {
+			warm.put(sha256.Sum256([]byte(dotted(r))), srv)
+		}
+	}
+}
+
 // runs remembers how long each statement last held its slot, by statement text, so one that took
 // limit or more takes a slot for long work next time (see heavyCap). A statement seen for the first
 // time is short; limit 0 makes every statement short.
@@ -138,21 +171,17 @@ func (r *runTimes) use(k [32]byte) use {
 // statements wait.
 func heavyCap(srv *quackServer) int { return max(1, srv.slots-1) }
 
-// take pops a free slot of the up server with the fewest pinned models, then the most free slots,
-// or returns nil. A slot for a pin or a long statement counts at once, and only below heavyCap.
-// Caller holds mu.
-func (p *pool) take(u use) *slot {
+// take pops a free slot of near, if it is up with at least half its slots free, or else of the
+// up server with the fewest pinned models, then the most free slots, or returns nil. A slot for a
+// pin or a long statement counts at once, and only below heavyCap. Caller holds mu.
+func (p *pool) take(u use, near *quackServer) *slot {
 	var best *quackServer
-	for i := range p.servers {
-		srv := p.servers[(p.next+i)%len(p.servers)]
-		if u != useShort && srv.pins+srv.long >= heavyCap(srv) {
-			continue
-		}
-		if !srv.down && len(srv.free) > 0 && (best == nil || srv.pins < best.pins ||
-			srv.pins == best.pins && (len(srv.free) > len(best.free) ||
-				len(srv.free) == len(best.free) && srv.working < best.working)) {
-			best = srv
-		}
+	if near != nil && !near.down && 2*len(near.free) >= near.slots && len(near.free) > 0 &&
+		(u == useShort || near.pins+near.long < heavyCap(near)) {
+		best = near
+	}
+	if best == nil {
+		best = p.leastBusy(u)
 	}
 	if best == nil {
 		return nil
@@ -171,11 +200,29 @@ func (p *pool) take(u use) *slot {
 	return s
 }
 
+// leastBusy returns the up server with a free slot for u that has the fewest pinned models, then
+// the most free slots, then the least working memory; ties take turns. Caller holds mu.
+func (p *pool) leastBusy(u use) *quackServer {
+	var best *quackServer
+	for i := range p.servers {
+		srv := p.servers[(p.next+i)%len(p.servers)]
+		if u != useShort && srv.pins+srv.long >= heavyCap(srv) {
+			continue
+		}
+		if !srv.down && len(srv.free) > 0 && (best == nil || srv.pins < best.pins ||
+			srv.pins == best.pins && (len(srv.free) > len(best.free) ||
+				len(srv.free) == len(best.free) && srv.working < best.working)) {
+			best = srv
+		}
+	}
+	return best
+}
+
 // handOut gives free slots to waiting queries, oldest first, passing over a pin or long statement
 // that no server may take now. Caller holds mu.
 func (p *pool) handOut() {
 	for i := 0; i < len(p.waiters); {
-		s := p.take(p.waiters[i].u)
+		s := p.take(p.waiters[i].u, p.waiters[i].near)
 		if s == nil {
 			i++
 			continue
@@ -200,8 +247,13 @@ func (p *pool) acquire(ctx context.Context) (*slot, error) { return p.acquireFor
 
 // acquireFor is acquire, for use u; hand a pin's slot back with unpin.
 func (p *pool) acquireFor(ctx context.Context, u use) (*slot, error) {
+	return p.acquireNear(ctx, u, nil)
+}
+
+// acquireNear is acquireFor, preferring near (see take).
+func (p *pool) acquireNear(ctx context.Context, u use, near *quackServer) (*slot, error) {
 	p.mu.Lock()
-	if s := p.take(u); s != nil {
+	if s := p.take(u, near); s != nil {
 		p.mu.Unlock()
 		stats.waited(0)
 		return s, nil
@@ -211,7 +263,7 @@ func (p *pool) acquireFor(ctx context.Context, u use) (*slot, error) {
 		return nil, errNoServer
 	}
 	w := make(chan *slot, 1)
-	p.waiters = append(p.waiters, waiter{w, u})
+	p.waiters = append(p.waiters, waiter{w, u, near})
 	p.mu.Unlock()
 
 	start := time.Now()

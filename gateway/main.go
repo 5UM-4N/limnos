@@ -170,7 +170,7 @@ func (s *server) session(ctx context.Context, q string, fn func(*sql.Conn) error
 		first = "BEGIN TRANSACTION"
 	}
 	key := sha256.Sum256([]byte(q))
-	sl, conn, err := s.connect(ctx, first, runs.use(key))
+	sl, conn, err := s.connect(ctx, first, runs.use(key), warmFor(key))
 	if err != nil {
 		return err
 	}
@@ -183,6 +183,9 @@ func (s *server) session(ctx context.Context, q string, fn func(*sql.Conn) error
 	}
 	defer func() {
 		runs.put(key, time.Since(ran))
+		if err == nil {
+			ranOn(key, sl.srv)
+		}
 		cleanConns.Delete(conn)
 		onSlot(ctx, nil)
 		disconnect(conn)
@@ -209,9 +212,9 @@ func (s *server) session(ctx context.Context, q string, fn func(*sql.Conn) error
 
 // connect takes a slot (for a pinned model if pin) and CONNECTs one of its connections, running
 // first there. A server that can't be reached leaves rotation and the next slot comes from another.
-func (s *server) connect(ctx context.Context, first string, u use) (*slot, *sql.Conn, error) {
+func (s *server) connect(ctx context.Context, first string, u use, near *quackServer) (*slot, *sql.Conn, error) {
 	for { // ends: each failure takes a server out, and acquire fails once none is left
-		sl, err := s.pool.acquireFor(ctx, u)
+		sl, err := s.pool.acquireNear(ctx, u, near)
 		if err != nil {
 			return nil, nil, err
 		}
