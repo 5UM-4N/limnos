@@ -27,7 +27,9 @@ metadata:
     {{- include "limnos.labels" (list . "quack") | nindent 4 }}
 spec:
   serviceName: {{ $name }}
+  {{- if not .Values.quack.autoscaling.enabled }}
   replicas: {{ $pool.replicas }}
+  {{- end }}
   podManagementPolicy: Parallel
   selector:
     matchLabels:

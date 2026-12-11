@@ -30,7 +30,7 @@ data:
 {{- with $ }}
 {{- $replicas := $pool.gatewayReplicas | default .Values.gateway.replicas }}
 {{- $uris := list }}
-{{- range $i := until (int $pool.replicas) }}
+{{- range $i := until (int $pool.max) }}
 {{- $uris = append $uris (printf "quack:%s-%d.%s:9494" $pool.quack $i (include "limnos.quackDomain" $)) }}
 {{- end }}
 ---

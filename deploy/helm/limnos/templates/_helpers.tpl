@@ -180,7 +180,19 @@ quack/gateway: the names of its StatefulSets. Parse with fromYamlArray. */}}
 {{- end -}}
 {{- $pools = append $pools (merge (dict "quack" (printf "%s-quack-%s" $full .name) "gateway" (printf "%s-gateway-%s" $full .name)) .) -}}
 {{- end -}}
-{{- toYaml $pools -}}
+{{- /* max: the most Quack servers a pool runs, and so attaches (see quack-autoscale.yaml) */ -}}
+{{- $out := list -}}
+{{- range $pools -}}
+{{- $max := .replicas -}}
+{{- if $.Values.quack.autoscaling.enabled -}}
+{{- $max = .maxReplicas | default $.Values.quack.autoscaling.maxReplicas -}}
+{{- if lt (int $max) (int .replicas) -}}
+{{- fail (printf "quack: pool %s has maxReplicas %v under its replicas %v" .name $max .replicas) -}}
+{{- end -}}
+{{- end -}}
+{{- $out = append $out (merge (dict "max" $max) .) -}}
+{{- end -}}
+{{- toYaml $out -}}
 {{- end -}}
 
 {{/* A NetworkPolicy peer: the release's pods of one component; call with (list $ "component"). */}}
