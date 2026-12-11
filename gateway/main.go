@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -21,11 +22,14 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	duckdb "github.com/duckdb/duckdb-go/v2"
 	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -51,6 +55,21 @@ func main() {
 	}
 	if runs.limit, err = time.ParseDuration(getenv("LONG_QUERY", "1s")); err != nil || runs.limit < 0 {
 		log.Fatal("LONG_QUERY must be a duration such as 1s, or 0 to treat every statement alike")
+	}
+	cacheMB, err := strconv.Atoi(getenv("RESULT_CACHE_MB", "64"))
+	if err != nil || cacheMB < 0 {
+		log.Fatal("RESULT_CACHE_MB must be a whole number of MiB, or 0 to turn the result cache off")
+	}
+	if cacheMB > 0 { // see results.go
+		maxResult = cacheMB << 20 / 64
+		results = newMemStore(cacheMB << 20)
+		if u := os.Getenv("REDIS_URL"); u != "" {
+			opt, err := redis.ParseURL(u)
+			if err != nil {
+				log.Fatal("REDIS_URL must be a redis:// or rediss:// URL")
+			}
+			results = redisStore{redis.NewClient(opt)}
+		}
 	}
 	wait, err := time.ParseDuration(getenv("QUEUE_TIMEOUT", "30s"))
 	if err != nil || wait <= 0 {
@@ -273,11 +292,53 @@ func (s *server) DoGetStatement(ctx context.Context, t flightsql.StatementQueryT
 		started, start, rows := false, time.Now(), int64(0)
 		ctx, lq := inflight.track(ctx, query)
 		err := s.session(ctx, query, func(conn *sql.Conn) error {
-			run, done, readOnly, err := allow(ctx, conn, query)
+			run, done, v, err := allow(ctx, conn, query)
 			if err != nil {
 				return err
 			}
 			defer done()
+			// send streams rdr to the client, keeping a copy in k unless it is nil.
+			send := func(rdr array.RecordReader, k *keeper) error {
+				schema <- rdr.Schema()
+				stats.stage("first_result", time.Since(start))
+				started = true
+				for rdr.Next() {
+					rec := rdr.RecordBatch()
+					rows += rec.NumRows()
+					lq.rows.Store(rows)
+					k.add(rec)
+					rec.Retain() // the Flight server releases each chunk after sending it
+					select {
+					case out <- flight.StreamChunk{Data: rec}:
+					case <-ctx.Done():
+						rec.Release()
+						return ctx.Err()
+					}
+				}
+				if err := rdr.Err(); err != nil || !v.readOnly {
+					return err
+				}
+				// The result is complete and nothing was written: the client needn't wait for
+				// COMMIT, which session runs next on the slot.
+				early = true
+				end()
+				return nil
+			}
+			var key string
+			age := cacheAge(ctx)
+			if age > 0 && results != nil && v.atSnap { // see results.go
+				key = resultKey(query, v.snap)
+				if val, ok := results.get(ctx, key); ok {
+					if stream, ok := fresh(val, age, time.Now()); ok {
+						if rdr, err := ipc.NewReader(bytes.NewReader(stream)); err == nil {
+							defer rdr.Release()
+							stats.cached("hit")
+							return send(rdr, nil)
+						}
+					}
+				}
+				stats.cached("miss")
+			}
 			return run.Raw(func(dc any) error {
 				ar, err := duckdb.NewArrowFromConn(dc.(driver.Conn))
 				if err != nil {
@@ -288,28 +349,14 @@ func (s *server) DoGetStatement(ctx context.Context, t flightsql.StatementQueryT
 					return err
 				}
 				defer rdr.Release()
-				schema <- rdr.Schema()
-				stats.stage("first_result", time.Since(start))
-				started = true
-				for rdr.Next() {
-					rec := rdr.RecordBatch()
-					rows += rec.NumRows()
-					lq.rows.Store(rows)
-					rec.Retain() // the Flight server releases each chunk after sending it
-					select {
-					case out <- flight.StreamChunk{Data: rec}:
-					case <-ctx.Done():
-						rec.Release()
-						return ctx.Err()
-					}
+				var k *keeper
+				if key != "" {
+					k = newKeeper(rdr.Schema())
 				}
-				if err := rdr.Err(); err != nil || !readOnly {
+				if err := send(rdr, k); err != nil {
 					return err
 				}
-				// The result is complete and nothing was written: the client needn't wait for
-				// COMMIT, which session runs next on the slot.
-				early = true
-				end()
+				k.store(key, age)
 				return nil
 			})
 		})

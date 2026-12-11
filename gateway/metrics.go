@@ -77,10 +77,12 @@ type metrics struct {
 	waits   *hist
 	stages  map[string]*hist
 	waiting int
+	cache   map[string]uint64 // result cache outcomes (see results.go)
 }
 
 func newMetrics() *metrics {
-	m := &metrics{calls: map[[2]string]uint64{}, refused: map[string]uint64{}, waits: newHist(waitBuckets), stages: map[string]*hist{}}
+	m := &metrics{calls: map[[2]string]uint64{}, refused: map[string]uint64{}, waits: newHist(waitBuckets), stages: map[string]*hist{},
+		cache: map[string]uint64{"hit": 0, "miss": 0, "stored": 0, "too_big": 0, "error": 0}}
 	for _, r := range refusalReasons {
 		m.refused[r] = 0 // listed from the start, so alerts on them see a zero rather than nothing
 	}
@@ -98,6 +100,13 @@ func (m *metrics) stage(name string, d time.Duration) {
 }
 
 var stats = newMetrics()
+
+// cached counts one result cache outcome: hit, miss, stored, too_big or error (Redis).
+func (m *metrics) cached(outcome string) {
+	m.mu.Lock()
+	m.cache[outcome]++
+	m.mu.Unlock()
+}
 
 func (m *metrics) call(method string, err error) {
 	code := status.Code(err)
@@ -161,6 +170,12 @@ func (m *metrics) write(w io.Writer, p *pool) {
 	sort.Strings(reasons)
 	for _, r := range reasons {
 		fmt.Fprintf(w, "limnos_gateway_refusals_total{reason=%q} %d\n", r, m.refused[r])
+	}
+
+	fmt.Fprint(w, "# HELP limnos_gateway_result_cache_total Result cache outcomes for statements sent with x-limnos-cache.\n"+
+		"# TYPE limnos_gateway_result_cache_total counter\n")
+	for _, o := range []string{"error", "hit", "miss", "stored", "too_big"} {
+		fmt.Fprintf(w, "limnos_gateway_result_cache_total{outcome=%q} %d\n", o, m.cache[o])
 	}
 
 	fmt.Fprint(w, "# HELP limnos_gateway_queue_wait_seconds Time queries waited for a query slot, including those refused as busy.\n"+
