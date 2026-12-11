@@ -3,7 +3,7 @@
 {% block main %}
 <nav class="crumbs" aria-label="Breadcrumb"><a href="/lake">Lake</a> <span aria-hidden="true">›</span> {{ schema }} <span aria-hidden="true">›</span> <span aria-current="page">{{ table }}</span></nav>
 <h1>{{ schema }}.{{ table }}</h1>
-{% if error %}<p class="error" role="alert">Could not read the snapshots through the gateway: {{ error }}</p>{% endif %}
+{% if error %}<p class="error" role="alert">Could not read the snapshots through the coordinator: {{ error }}</p>{% endif %}
 <h2>Snapshots that changed this table</h2>
 {% if snapshots %}
 <table data-table>

@@ -146,4 +146,15 @@ BigQuery, dbt Cloud). Pages built before these rules are being brought in line i
 | Run | run | One execution of a dbt project |
 | Token | SQL token, CI token | A bearer credential for clients; a CI token belongs to a project's service account |
 
-The pages still say Quack server, gateway and dbt worker; they move to these names with the navigation change.
+The pages use these names. Where a row names a worker or coordinator, a muted "Quack server" or "gateway" after it
+ties it to the logs.
+
+## Page layout
+
+- `macros.html` holds the shared pieces; import it with `{% import "macros.html" as ui %}`.
+  `ui.head(title, href, label)` is the page title with its one primary action at the right;
+  `ui.tabs(items, current)` is a row of link tabs, each `(key, href, label)`, the current one marked `aria-current`.
+- A list page has no create form. Its primary action links to the form's own page (`/projects/new`, `/users/new`,
+  …), which posts where the old form did. The top bar's **+ New** menu lists the same pages, filtered by permission.
+- Tabs are links (`?tab=`), so they work without script and survive the page's own refresh.
+- The account menu holds the theme, password, own tokens and Sign out.

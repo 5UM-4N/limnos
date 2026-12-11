@@ -1,0 +1,14 @@
+{#- Shared page parts. A page imports them with {% import "macros.html" as ui %}. -#}
+
+{#- The page title, with the page's main action at the top right when there is one: a link styled as the primary button. -#}
+{% macro head(title, href=None, label=None) -%}
+<div class="page-head"><h1>{{ title }}</h1>{% if href %}<a class="button primary" href="{{ href }}">{{ label }}</a>{% endif %}</div>
+{%- endmacro %}
+
+{#- Tabs inside a page, as links, so each tab has its own URL and works without JavaScript.
+    items: (key, href, label) triples; current: the key of the tab shown. -#}
+{% macro tabs(items, current) -%}
+<nav class="tabs" aria-label="Sections of this page">
+  {%- for key, href, label in items %}<a href="{{ href }}"{% if key == current %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor -%}
+</nav>
+{%- endmacro %}

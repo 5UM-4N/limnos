@@ -2,7 +2,7 @@
 {% block title %}Lake{% endblock %}
 {% block main %}
 <h1>Lake</h1>
-{% if error %}<p class="error" role="alert">Could not read the lake through the gateway: {{ error }}</p>{% endif %}
+{% if error %}<p class="error" role="alert">Could not read the lake through the coordinator: {{ error }}</p>{% endif %}
 {% if tables %}
 <table data-table>
   <thead><tr><th data-dh-filter>Schema</th><th>Name</th><th data-dh-filter>Kind</th><th>Estimated rows</th></tr></thead>

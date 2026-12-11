@@ -811,7 +811,25 @@ def overview(request: Request, conn: DB, user=need("view")):
         "ORDER BY status <> 'failed', project").fetchall()
     failed = conn.execute("SELECT count(*) AS n FROM control.runs WHERE status = 'failed' "
                           "AND finished_at > now() - interval '1 day'").fetchone()["n"]
-    return page(request, "overview.html", user, quack=quack, latest=latest, failed_day=failed, **fleet(conn, user))
+    # Queries in each of the last 24 hours, this one included, oldest first: the user's own, or with platform.admin
+    # everyone's, as in history().
+    ago = {r["h"]: r["n"] for r in conn.execute(
+        "SELECT extract(epoch FROM date_trunc('hour', now()) - date_trunc('hour', at))::int / 3600 AS h, count(*) AS n "
+        "FROM control.statement_log WHERE at >= date_trunc('hour', now()) - interval '23 hours' AND (user_id = %s OR %s) "
+        "GROUP BY 1", [user["id"], "platform.admin" in user["perms"]]).fetchall()}
+    attention = {
+        "sources": conn.execute("SELECT id, name, check_error FROM control.connectors WHERE check_error IS NOT NULL "
+                                "ORDER BY name").fetchall() if "connectors.manage" in user["perms"] else [],
+        "tokens": conn.execute("SELECT name, expires_at FROM control.api_tokens WHERE user_id = %s AND session_hash IS NULL "
+                               "AND expires_at > now() AND expires_at < now() + interval '7 days' ORDER BY expires_at",
+                               [user["id"]]).fetchall()}
+    recent = {
+        "saved": conn.execute("SELECT id, name, saved_at FROM control.saved_queries WHERE user_id = %s "
+                              "ORDER BY saved_at DESC LIMIT 5", [user["id"]]).fetchall(),
+        "runs": conn.execute(RUNS + "WHERE r.requested_by = %s ORDER BY r.id DESC LIMIT 5", [user["username"]]).fetchall()}
+    return page(request, "overview.html", user, quack=quack, latest=latest, failed_day=failed,
+                queries_by_hour=[ago.get(h, 0) for h in range(23, -1, -1)], attention=attention, recent=recent,
+                **fleet(conn, user))
 
 
 # ---------- users, roles and the audit log ----------
@@ -1016,6 +1034,35 @@ def project_or_404(conn, pid):
 @app.get("/projects")
 def projects(request: Request, conn: DB, user=need("view")):
     return projects_page(request, conn, user)
+
+
+# Each create form has its own page, opened from its list's main action or the top bar's New menu; it posts to the
+# same address as before, which answers as it always has.
+
+@app.get("/projects/new")
+def new_project(request: Request, user=need("projects.manage")):
+    return page(request, "project_new.html", user)
+
+
+@app.get("/schedules/new")
+def new_schedule(request: Request, conn: DB, user=need("projects.manage")):
+    return page(request, "schedule_new.html", user,
+                projects=conn.execute("SELECT id, name FROM control.projects ORDER BY name").fetchall())
+
+
+@app.get("/users/new")
+def new_user(request: Request, conn: DB, user=need("users.manage")):
+    return page(request, "user_new.html", user, roles=all_roles(conn))
+
+
+@app.get("/roles/new")
+def new_role(request: Request, user=need("users.manage")):
+    return page(request, "role_new.html", user)
+
+
+@app.get("/tokens/new")
+def new_token(request: Request, user=need("sql.run")):
+    return page(request, "token_new.html", user)
 
 
 def projects_page(request, conn, user, webhook=None):
@@ -1267,16 +1314,21 @@ def connectors(request: Request, conn: DB, user=need("connectors.manage")):
     return connectors_page(request, conn, user)
 
 
+@app.get("/connectors/new")
+def new_connector(request: Request, user=need("connectors.manage")):
+    return page(request, "connector_form.html", user, editing=None, types=CONNECTOR_TYPES, key_set=CONNECTOR_BOX is not None)
+
+
 @app.get("/connectors/{cid}")
 def connector(request: Request, conn: DB, cid: int, user=need("connectors.manage")):
-    return connectors_page(request, conn, user, editing=connector_or_404(conn, cid))
+    return page(request, "connector_form.html", user, editing=connector_or_404(conn, cid), types=CONNECTOR_TYPES,
+                key_set=CONNECTOR_BOX is not None)
 
 
-def connectors_page(request, conn, user, editing=None):
+def connectors_page(request, conn, user):
     rows = conn.execute("SELECT id, name, type, role, options, tables, secret IS NOT NULL AS has_secret, enabled, created_at, "
                         "updated_at FROM control.connectors ORDER BY name").fetchall()
-    return page(request, "connectors.html", user, connectors=rows, editing=editing, types=CONNECTOR_TYPES,
-                key_set=CONNECTOR_BOX is not None)
+    return page(request, "connectors.html", user, connectors=rows, types=CONNECTOR_TYPES, key_set=CONNECTOR_BOX is not None)
 
 
 @app.post("/connectors")
@@ -1761,7 +1813,7 @@ def queries(request: Request, conn: DB, saved: int | None = None, user=need("sql
 @app.post("/queries")
 def run_sql(request: Request, conn: DB, sql: Annotated[str, Form()], user=need("sql.run")):
     if not sql.strip():
-        bad("Write a statement to run")
+        bad("Write a query to run")
     result = error = None
     try:
         columns, rows, truncated = run_query(session_token(conn, request, user), sql)
@@ -1775,7 +1827,7 @@ def run_sql(request: Request, conn: DB, sql: Annotated[str, Form()], user=need("
 def download_csv(request: Request, conn: DB, sql: Annotated[str, Form()], user=need("sql.run")):
     """The whole result as CSV, streamed batch by batch, so it has no row limit and isn't held in memory."""
     if not sql.strip():
-        bad("Write a statement to run")
+        bad("Write a query to run")
     c = flightsql.connect(env["GATEWAY_URI"], autocommit=True, db_kwargs={
         "adbc.flight.sql.authorization_header": f"Bearer {session_token(conn, request, user)}"})
     try:
@@ -1814,7 +1866,7 @@ def save_query(request: Request, conn: DB, sql: Annotated[str, Form()], name: An
     """Save the editor's statement under a name; the same name again replaces it."""
     name = name.strip()
     if not sql.strip() or not 1 <= len(name) <= 100:
-        bad("Give the statement and a name of 1 to 100 characters")
+        bad("Give the query and a name of 1 to 100 characters")
     conn.execute("INSERT INTO control.saved_queries (user_id, name, sql) VALUES (%s, %s, %s) ON CONFLICT (user_id, name) "
                  "DO UPDATE SET sql = excluded.sql, saved_at = now()", [user["id"], name, sql])
     return queries_page(request, conn, user, sql=sql, notice=f"Saved as “{name}”.")
@@ -1901,7 +1953,7 @@ def kill_query(request: Request, conn: DB, gateway: Annotated[str, Form()], quer
                        "WHERE g.gateway = %s AND q->>'id' = %s", [gateway, query]).fetchone()
     # One answer whether it is gone or someone else's, so ids tell nothing.
     if not row or not ("platform.admin" in user["perms"] or row["q"]["user_id"] == user["id"]):
-        raise HTTPException(404, "No such running statement: it may have just finished")
+        raise HTTPException(404, "No such running query: it may have just finished")
     conn.execute("INSERT INTO control.query_kills (gateway, query_id, requested_by) VALUES (%s, %s, %s) "
                  "ON CONFLICT DO NOTHING", [gateway, query, user["username"]])
     audit(conn, user["username"], "query.kill", row["q"]["username"], gateway=gateway, sql=row["q"]["sql"][:300])

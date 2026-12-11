@@ -446,6 +446,11 @@ check("Settings shows the backup schedule and the last backup",
       {"schedule", "last"} <= set(body["backup"]) and body["errors"] == [], (body["backup"], body["errors"]))
 status, page = admin.get("/settings", html=True)
 check("the Settings page renders", status == 200 and "lock_configuration" in page, status)
+for path, form in [("/projects/new", 'action="/projects"'), ("/schedules/new", "<h1>Add a schedule</h1>"),
+                   ("/users/new", 'action="/invites"'), ("/roles/new", 'action="/roles"'), ("/tokens/new", 'action="/tokens"'),
+                   ("/connectors/new", 'action="/connectors"')]:
+    status, page = admin.get(path, html=True)
+    check(f"{path} renders its form", status == 200 and form in page, status)
 _, body = admin.get("/connect")
 check("Connect gives the Flight SQL address of the panel's own host", body.get("uri") == "grpc+tls://" +
       urllib.parse.urlsplit(URL).netloc, body)
@@ -907,8 +912,8 @@ if len(up) > 1:  # Compose runs two Quack servers; a kind install may run one
         check("a second statement goes to the other Quack server, the one with more free slots",
               found[0]["quack"] != found[1]["quack"], found)
 check("and a dbt worker that is up", any(w["up"] for w in body["dbt_workers"]), body["dbt_workers"])
-status, page = analyst.get("/workers", html=True)
-check("the page renders", status == 200 and "<h2>Running statements</h2>" in page and ">Kill</button>" in page, status)
+status, page = analyst.get("/workers?tab=queries", html=True)
+check("the page renders", status == 200 and ">Running queries</h2>" in page and ">Kill</button>" in page, status)
 _, body = viewer.get("/workers")
 check("another user sees the workers but not the statements", body["gateways"] and not body["queries"], body["queries"])
 other_pw = secrets.token_urlsafe(12)
