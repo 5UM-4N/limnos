@@ -1,6 +1,6 @@
-# Limnos
+# Drakehouse
 
-Limnos is an open-source, self-hosted lakehouse platform built on DuckDB 2.0 and DuckLake. It is meant to run on Docker Compose or Kubernetes and gives a team:
+Drakehouse is an open-source, self-hosted lakehouse platform built on DuckDB 2.0 and DuckLake. It is meant to run on Docker Compose or Kubernetes and gives a team:
 
 - one gateway that every SQL client connects through, with per-user table grants
 - optional scheduled dbt runs against the same lake
@@ -13,7 +13,7 @@ Limnos is an open-source, self-hosted lakehouse platform built on DuckDB 2.0 and
 You need Docker with Compose v2 (give it at least 8 GB of memory), `make`, `git` and Python 3.10 or later. The first start builds the images, which takes a few minutes.
 
 ```bash
-git clone https://github.com/naaico-tech/limnos.git && cd limnos
+git clone https://github.com/naaico-tech/drakehouse.git && cd drakehouse
 ```
 
 ```bash
@@ -72,7 +72,7 @@ make smoke
 
 On first run, `make up` writes `deploy/compose/.env` from `.env.example` with a random value for each secret: the PostgreSQL password, the S3 secret key, the Quack token, the gateway's admin token and the first admin's password for the admin panel. It prints only that password, once. `make init` does the same on its own, and on an existing `.env` it fills in only what is missing, keeping every other value. The stack refuses to start while any secret in `.env` is still a `change-me` placeholder.
 
-To run released images instead of building them (none are published yet; the first release will be 0.1.0), pull them from the GitHub Container Registry (`ghcr.io/naaico-tech/limnos-quack`, `-gateway`, `-worker` and `-control`, for linux/amd64 and linux/arm64). `LIMNOS_VERSION` picks the release, by default the one this checkout's Helm chart names; a commit SHA on `master` also works. Pass `IMAGES=published` to every `make` command that starts services (`up`, `worker-smoke`, `restore`), or export it. The smoke test images are still built locally.
+To run released images instead of building them (none are published yet; the first release will be 0.1.0), pull them from the GitHub Container Registry (`ghcr.io/naaico-tech/drakehouse-quack`, `-gateway`, `-worker` and `-control`, for linux/amd64 and linux/arm64). `DRAKEHOUSE_VERSION` picks the release, by default the one this checkout's Helm chart names; a commit SHA on `main` also works. Pass `IMAGES=published` to every `make` command that starts services (`up`, `worker-smoke`, `restore`), or export it. The smoke test images are still built locally.
 
 ```bash
 make up IMAGES=published
@@ -91,19 +91,9 @@ make ca
 
 The gateway works around the Quack parameter limit by writing each bound value into the SQL as a typed literal. It attaches every Quack server in `QUACK_URIS` (comma-separated) and sends each statement to the one with the most free query slots, so load spreads and a busy server gets new work last. Each server gets `MAX_CONCURRENT_QUERIES` slots (default 4); the rest queue, and a query that waits longer than `QUEUE_TIMEOUT` (default `30s`) fails with `RESOURCE_EXHAUSTED`. A server the gateway can't reach leaves rotation, statements go to the others, and the gateway checks it every two seconds until it answers again. Statements fail with `UNAVAILABLE` only while no server answers. One statement still runs on one server: more servers add room for more statements at once, not speed for a single one.
 
-**Quack server settings.** Each Quack server sizes itself to its container at startup, before it locks its configuration. These environment variables change that:
-
-- `MEMORY_LIMIT`: DuckDB's `memory_limit`. Default: 75% of the container's memory limit, which leaves room for memory DuckDB doesn't count, or, with no limit, DuckDB's own 80% of the machine. Compose sets it to `QUACK_MEMORY_LIMIT` (256MB, under the servers' `mem_limit` of `QUACK_MEM_CAP`, 1g), small enough that the smoke test's sort spills.
-- `THREADS`: DuckDB's `threads`. Default: the container's CPU limit rounded down, at least 1, or every core with no limit. (DuckDB 2.0 reads the CPU limit itself but rounds it up, so 1.5 CPUs would get 2 threads.) Both defaults read cgroup v2. On a cgroup v1 host DuckDB's own detection applies, so set them there.
-- `MAX_TEMP_DIRECTORY_SIZE`: the most a server spills to `/tmp/spill`, for example `9GiB`. Default: 90% of the free disk.
-- `EXTERNAL_FILE_CACHE`: `true` by default, `false` to turn it off. It caches the bytes read from lake files, within `memory_limit`, so repeated reads skip S3.
-- `HTTP_METADATA_CACHE`, `PARQUET_METADATA_CACHE`: `true` by default, `false` to turn one off. They cache S3 object metadata and Parquet footers; with them on, the bench ran 4 to 9% faster on TPC-H and the dashboard mix. Lake files are never rewritten in place, so nothing cached goes stale.
-
-**Sizing `MAX_CONCURRENT_QUERIES`.** Statements running at once on a server share its `memory_limit`, and one that needs more than its share spills or fails. A server can run up to `MAX_CONCURRENT_QUERIES × gateways` statements at once. So pick the memory one typical heavy statement needs, and keep `MAX_CONCURRENT_QUERIES × gateways × that` at or under `memory_limit`. For example, with a 3 GiB limit, two gateways and statements needing about 384 MiB each: 3 GiB ÷ 2 ÷ 384 MiB = 4 (the default). The Workers page shows each server's memory in use and spilled to disk. Much spilling means fewer slots or more memory. Lowering it makes more statements queue (and fail after `QUEUE_TIMEOUT`) rather than spill. Raising it suits many small statements, such as dashboards.
-
 `make down` stops the stack and deletes its data.
 
-The stack also runs a dbt worker (`worker/`, dbt-core with dbt-duckdb and `dbt-limnos`). It takes its runs from a queue in the `control` schema of the catalog database, which the control plane creates: `control.projects` holds each project's kind (`dbt`), Git URL, ref and target schema, and `control.runs` holds each run's status, log and per-model results. To run a project, insert a row into `control.runs`. A worker claims it, fetches the project at its ref, runs `dbt build` through the gateway as the project's service account (see [Access to data](#access-to-data)) and records the outcome. Workers can run side by side without taking the same run, and a project runs one run at a time: its next run waits until the current one ends. A waiting worker touches its row in `control.workers` every 15 seconds, which is how the panel's Workers page knows it is up. A stopped worker (SIGTERM) finishes its current run first. The worker is optional: start the stack with `docker compose up -d --scale worker=0` (from `deploy/compose`) and everything else works; runs stay queued until a worker starts. To check it:
+The stack also runs a dbt worker (`worker/`, dbt-core with dbt-duckdb and `dbt-drakehouse`). It takes its runs from a queue in the `control` schema of the catalog database, which the control plane creates: `control.projects` holds each project's kind (`dbt`), Git URL, ref and target schema, and `control.runs` holds each run's status, log and per-model results. To run a project, insert a row into `control.runs`. A worker claims it, fetches the project at its ref, runs `dbt build` through the gateway as the project's service account (see [Access to data](#access-to-data)) and records the outcome. Workers can run side by side without taking the same run, and a project runs one run at a time: its next run waits until the current one ends. A waiting worker touches its row in `control.workers` every 15 seconds, which is how the panel's Workers page knows it is up. A stopped worker (SIGTERM) finishes its current run first. The worker is optional: start the stack with `docker compose up -d --scale worker=0` (from `deploy/compose`) and everything else works; runs stay queued until a worker starts. To check it:
 
 ```bash
 make worker-smoke
@@ -119,8 +109,7 @@ The control plane (`control/`, Python with FastAPI) serves the admin panel at <h
 - **Workers:** a live view of what runs SQL and dbt. It lists the Quack servers, the workers that run statements: whether each is up or out of rotation, the statements it is running and its slots in use across all gateways, its memory in use and spilled to disk, and the gateways that attach it. Then the gateways, the coordinators in front of them: their Quack servers, query slots in use, statements waiting for a slot, and statements finished since each started. Below are the statements running now, with who sent each, on which Quack server and through which gateway, for how long and how many rows it has sent, and a button to kill each. You see and kill your own statements; a platform admin sees and kills everyone's, and every kill is in the audit log. It also lists the dbt workers, whether each is up and the run it is on. The page reloads every five seconds until you pause it.
 - **Projects and runs:** add projects (today only dbt projects: Git URL, ref, target schema), run them now, schedule them with cron expressions (UTC), and read each run's full log and per-model results. Failed runs can be retried. The scheduler runs inside the control plane and queues runs in the same `control.runs` table the workers claim from.
 - **Lake:** schemas, tables and views, and the snapshots that changed each table, read through the gateway with its admin token.
-- **Connectors:** a platform admin names the databases and buckets outside the lake that will be mounted as catalogs of the same name: PostgreSQL, MySQL, an Iceberg REST catalog, or files in S3. Each is a *source* (read-only) or a *destination* (written by service accounts). Options are checked against strict patterns, and passwords and keys are encrypted in the catalog database with `CONNECTOR_KEY` and never shown again. PostgreSQL sources are mounted read-only on every Quack server, and a role can be let read a source's catalog: each table is a view that reads PostgreSQL through `postgres_query`, so the gateway can check every read against those grants, and a connector's tables can be queried, joined with lake tables or copied into the lake (`CREATE TABLE lake.crm.customers AS SELECT * FROM pos.public.customers`, or a dbt model). Filters aren't pushed down to PostgreSQL, so each read fetches whole tables. Other types and destinations are stored but not mounted yet, and workers with `DIRECT_ATTACH=true` don't see connectors. Give a source a read-only login.
-- **Discovery:** a source's **Tables** page (for connector managers) lists what its login can read, with kinds, columns and row estimates, read from the control plane with that login (the password never reaches the browser), and lets you mount every table, including ones added later, or only those ticked. The pick is enforced: the gateway lets a role read only a ticked table's view, and refuses `postgres_query` with any other SQL, so an unticked table can't be read even with a grant on the connector. The **Catalog** page lists every source for everyone with the View permission: its state on the Quack servers and the roles that may read it, so people know whom to ask. Only those who may read a source, or manage connectors, see its tables and columns; where and as whom it connects is never shown there. Each Quack server re-reads the connectors every `CONNECTOR_REFRESH_SECONDS` (30): ticked tables, tables added to PostgreSQL and disabled connectors take effect without a restart, and at the gateway within its 30-second grant cache. Attaching a database is refused once a server has locked its configuration, so a newly added connector, or one whose host, database, login or password changed, needs the Quack servers restarted; the Catalog page says so (`restart needed`). There's no scanning the network for databases, on purpose: a connector names one database an admin chose.
+- **Connectors:** a platform admin names the databases and buckets outside the lake that will be mounted as catalogs of the same name: PostgreSQL, MySQL, an Iceberg REST catalog, or files in S3. Each is a *source* (read-only) or a *destination* (written by service accounts). Options are checked against strict patterns, and passwords and keys are encrypted in the catalog database with `CONNECTOR_KEY` and never shown again. Nothing mounts connectors yet. Give a source a read-only login, and a destination one that can write only its own database: a mount shows every schema its login can see.
 - **Users and audit log:** local accounts with built-in roles (Platform admin, Security admin, Data engineer, Analyst, Viewer) and each user's effective permissions. Passwords and session tokens are stored only as hashes. Only a platform admin can grant or change platform admins, and the last platform admin can't be removed, disabled or demoted. Every change to users, roles, grants, tokens, projects, schedules, runs and connectors is written to the audit log with who made it.
 - **Roles and SQL tokens:** custom roles and data grants, and personal tokens for SQL clients. See [Access to data](#access-to-data).
 - **Single sign-on (optional):** people can sign in through an OpenID Connect provider, beside local sign-in. See [Single sign-on](#single-sign-on).
@@ -147,8 +136,8 @@ Each page is also the API: send `Accept: application/json` to get JSON, and post
 A few routes also take a token instead of a session cookie, sent as `Authorization: Bearer <token>`: `POST /projects/{id}/run` queues a run, `GET /runs/{id}` returns its status and log, and `GET /runs/{id}/artifacts/{name}` returns `manifest.json`, `run_results.json` or `run.log`. Every other route refuses a token, so a leaked token can't manage users or projects. The token can be a personal one from the **SQL tokens** page, which acts with its user's permissions, or a project's **CI token**, which someone who manages users makes on the projects page (`POST /projects/{id}/tokens` with `name` and optional `expires_minutes`). A CI token belongs to the project's service account. It acts with that account's roles, so give the account a role with *Run and retry projects* and *View* beside its write grants, and it reaches only its own project. The control plane reads the token on every request, so a revoked or expired token stops working at once. For example, from GitHub Actions or Airflow:
 
 ```bash
-run=$(curl -fsS -X POST -H "Authorization: Bearer $LIMNOS_TOKEN" -H "Accept: application/json" https://lake.example.com/projects/3/run | jq .id)
-until status=$(curl -fsS -H "Authorization: Bearer $LIMNOS_TOKEN" -H "Accept: application/json" https://lake.example.com/runs/$run | jq -r .run.status); [ "$status" = success ] || [ "$status" = failed ]; do sleep 10; done
+run=$(curl -fsS -X POST -H "Authorization: Bearer $DRAKEHOUSE_TOKEN" -H "Accept: application/json" https://lake.example.com/projects/3/run | jq .id)
+until status=$(curl -fsS -H "Authorization: Bearer $DRAKEHOUSE_TOKEN" -H "Accept: application/json" https://lake.example.com/runs/$run | jq -r .run.status); [ "$status" = success ] || [ "$status" = failed ]; do sleep 10; done
 [ "$status" = success ]
 ```
 
@@ -184,14 +173,20 @@ cur.execute("SELECT count(*) FROM lake.my_schema.my_table")
 print(cur.fetchall())
 ```
 
+For **DBeaver, DataGrip, and other JDBC tools**, use the Arrow Flight SQL JDBC driver (`org.apache.arrow:flight-sql-jdbc-driver`) and put your personal token in the `token` driver property (not in the URL):
+
+```text
+jdbc:arrow-flight-sql://localhost:8443/?useEncryption=true&tlsRootCerts=/path/to/ca.pem
+```
+
 How the gateway enforces it:
 
-- **Token lookup.** The gateway reads tokens, users, roles and grants straight from the control plane's tables in the catalog database (`PG_DSN`), with a PostgreSQL login of its own, `limnos_gateway`. The control plane creates that role at start-up, or updates its password, and grants it only what the gateway needs: reading those tables (not users' password hashes), recording when tokens were last used, writing the statement log, and reporting its status and taking kills for the Workers page. It has no access to the lake's catalog or anything else. Compose takes its password from `GATEWAY_PG_PASSWORD` in `.env`; the Helm chart generates one. Creating the role needs a catalog login that may create roles; with one that can't, create `limnos_gateway` yourself with that password, and the control plane only grants it. It does not call the control plane, so SQL clients keep working while the panel is down or being upgraded, and no internal API or service credential is needed between the two. A token's user and grants are cached for 30 seconds: a revoked token, a disabled user or a removed grant stops working within that time.
+- **Token lookup.** The gateway reads tokens, users, roles and grants straight from the control plane's tables in the catalog database (`PG_DSN`), with a PostgreSQL login of its own, `drakehouse_gateway`. The control plane creates that role at start-up, or updates its password, and grants it only what the gateway needs: reading those tables (not users' password hashes), recording when tokens were last used, writing the statement log, and reporting its status and taking kills for the Workers page. It has no access to the lake's catalog or anything else. Compose takes its password from `GATEWAY_PG_PASSWORD` in `.env`; the Helm chart generates one. Creating the role needs a catalog login that may create roles; with one that can't, create `drakehouse_gateway` yourself with that password, and the control plane only grants it. It does not call the control plane, so SQL clients keep working while the panel is down or being upgraded, and no internal API or service credential is needed between the two. A token's user and grants are cached for 30 seconds: a revoked token, a disabled user or a removed grant stops working within that time.
 - **Plan-based checks.** Before running a statement, the gateway asks the Quack server to plan it, without running it, with `json_serialize_plan`. It then checks every table the plan reads or writes against the caller's grants. This catches tables reached through CTEs, joins, subqueries and views, because a view is expanded into its tables for whoever reads it. The plan and the statement run inside one transaction, so a view replaced in between can't change what runs. This applies to plain statements, prepared statements (each row of parameters) and updates. A Flight ticket or prepared-statement handle carries its SQL, which is checked again against whoever redeems it, so a made-up or replayed ticket gains nothing.
 - **Catalog metadata shows only what you may read.** `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `information_schema` and the `duckdb_tables()`, `duckdb_columns()`, `duckdb_schemas()` and `duckdb_views()` family work for everyone with *Run SQL*. A statement that reads only catalog metadata runs on a private, empty DuckDB in the gateway that holds just the lake schemas, tables and columns the caller may read, with no files, extensions or settings. So no query can show more than the grants. Views there show their columns but not their definitions. A statement that mixes metadata with table reads is refused. Flight SQL's own metadata calls (GetCatalogs, GetDbSchemas, GetTables and GetTableTypes, which BI tools and ADBC's `get_objects` and `get_table_schema` use to browse) answer from the same private catalog.
 - **Fail closed.** Anything the check doesn't recognise is refused: statements that don't plan, more than one statement at a time, plan operators not on a known list, and table functions other than `range`, `generate_series`, `unnest` and the catalog functions above. The Quack server's own lockdown (no files, URLs, `ATTACH`, `INSTALL` or `SET`) still applies underneath.
 - **Statement log.** Each gateway records every statement it runs or refuses: who sent it and with which token, its SQL (the first 4,000 characters, with bound parameters written in), the rows it returned or changed, how long it took, and whether it was refused and why. Queries only hand the entry to a buffer, and each gateway writes the buffer to `control.statement_log` every two seconds in one insert, so logging never slows a query. If the database can't be reached, those entries are dropped and the gateway logs how many. The Queries page shows the history: your own statements, or everyone's for a platform admin. The control plane deletes entries older than `STATEMENT_LOG_DAYS` (default 30; `control.statementLogDays` in the Helm chart) once an hour.
-- **Live statements and kills.** The Workers page has no connection to the gateways: they meet in the catalog database, like everything else. Every two seconds each gateway writes its status and the statements it is running to its own row in `control.gateways`, and takes the kills the panel left for it in `control.query_kills`. So the page and a kill lag by up to two seconds, and a statement shorter than that may never show as running. A killed statement is cancelled on its Quack server, its client gets an `ABORTED` error naming who killed it, and the statement log records the same. The Quack server's figures are read through a free query slot every ten seconds; while every slot is busy the last ones stand. Statements aren't measured one by one: memory is the Quack server's total. The gateway's metrics on port 9090 include `limnos_gateway_quack_up` for each of its Quack servers.
+- **Live statements and kills.** The Workers page has no connection to the gateways: they meet in the catalog database, like everything else. Every two seconds each gateway writes its status and the statements it is running to its own row in `control.gateways`, and takes the kills the panel left for it in `control.query_kills`. So the page and a kill lag by up to two seconds, and a statement shorter than that may never show as running. A killed statement is cancelled on its Quack server, its client gets an `ABORTED` error naming who killed it, and the statement log records the same. The Quack server's figures are read through a free query slot every ten seconds; while every slot is busy the last ones stand. Statements aren't measured one by one: memory is the Quack server's total. The gateway's metrics on port 9090 include `drakehouse_gateway_quack_up` for each of its Quack servers.
 - **Break-glass token.** `GATEWAY_ADMIN_TOKEN` (`ADMIN_TOKEN` in the gateway) still works and skips grant checks, though not the Quack lockdown. The control plane uses it for the overview and lake pages, which read catalog metadata. Keep it out of people's hands, and rotate it by changing the secret and restarting the gateway and control plane.
 
 Current limits of the checks:
@@ -201,13 +196,13 @@ Current limits of the checks:
 
 **dbt projects run as service accounts.** Each project gets its own service account (`dbt-project-<id>`), a user that can't sign in. It holds only the CI tokens made for it (see [Triggering runs from CI](#triggering-runs-from-ci)) and the workers' run tokens. Give it a role with *Run SQL* and *write* grants on the schemas the project builds.
 
-**Runs go through the gateway by default.** The worker runs dbt with the `limnos` adapter against the gateway (`GATEWAY_URI`), not against the lake. So every statement of the run, hooks, macros and `run_query` included, is checked against the service account's grants and logged under its name, like any SQL client's, and the models are spread over the Quack servers. A hook that writes a schema the account has no grant on is refused, and the run fails with the gateway's refusal in its log. A run now also needs the gateway and a Quack server, which restart in a rolling upgrade: models that fail because they can't be reached run again with `dbt retry`, after 15, 30 and 60 seconds (`RETRY_PAUSES`), and the run's results combine the attempts. This is the default because a project's Git repository then can't reach any further into the lake than its service account's grants allow, whoever can push to it.
+**Runs go through the gateway by default.** The worker runs dbt with the `drakehouse` adapter against the gateway (`GATEWAY_URI`), not against the lake. So every statement of the run, hooks, macros and `run_query` included, is checked against the service account's grants and logged under its name, like any SQL client's, and the models are spread over the Quack servers. A hook that writes a schema the account has no grant on is refused, and the run fails with the gateway's refusal in its log. A run now also needs the gateway and a Quack server, which restart in a rolling upgrade: models that fail because they can't be reached run again with `dbt retry`, after 15, 30 and 60 seconds (`RETRY_PAUSES`), and the run's results combine the attempts. This is the default because a project's Git repository then can't reach any further into the lake than its service account's grants allow, whoever can push to it.
 
 The run's token works like this:
 
 - The worker makes it when it claims the run: a new random token for the project's service account, stored as a hash in `control.api_tokens` like a CI token and named `worker run <id>`, so it shows on the SQL tokens page while the run goes and revoking it there stops the run's SQL. It is never the gateway's admin token.
 - It expires two minutes after it is made. The run's heartbeat pushes that out every 15 seconds, so a worker that dies takes its token with it within two minutes, as it does its run. The worker deletes the token once dbt ends, and the gateway may honour it for its 30-second cache time after that.
-- dbt gets it as `DBT_ENV_SECRET_LIMNOS_TOKEN`. dbt masks such variables in its output and lets only `profiles.yml` read them, so a project's macros can't print it. The worker logs commands, not the environment, and the token is in neither the run's log nor its artifacts.
+- dbt gets it as `DBT_ENV_SECRET_DRAKEHOUSE_TOKEN`. dbt masks such variables in its output and lets only `profiles.yml` read them, so a project's macros can't print it. The worker logs commands, not the environment, and the token is in neither the run's log nor its artifacts.
 - dbt sees only `DBT_*` variables, `PATH`, `HOME`, the proxy settings and `GATEWAY_URI` from the worker's environment. It gets no PostgreSQL, catalog or bucket credentials. The adapter refuses Python models and dbt-duckdb plugins, the only ways a project could run Python in the worker.
 
 The worker itself still holds the catalog login (for the run queue and the run tokens) and the bucket keys (to upload artifacts to `runs/<id>/`), so it can't drop them yet; dbt just never sees them. A worker database login limited to the control tables, and bucket keys limited to `runs/`, would take them away.
@@ -231,12 +226,12 @@ Upgrading from a version whose workers attached the lake directly: give each pro
 
 The plan checks themselves are unit-tested in `gateway/access_test.go` against real plans from an embedded DuckDB.
 
-### dbt from outside Limnos (prototype)
+### dbt from outside Drakehouse (prototype)
 
-`dbt-limnos/` is a dbt adapter for running a dbt project from a laptop or a CI runner through the gateway, instead of on Limnos's own workers. dbt-duckdb generates the SQL, as on the workers, and the adapter sends each statement over Flight SQL (ADBC) with a token. So the gateway checks every statement against the token's grants and logs it, like any SQL client. Use a personal token, or a project's CI token whose service account has a role with *Run SQL* and *write* on the target schema. The gateway accepts CI tokens as well as personal ones.
+`dbt-drakehouse/` is a dbt adapter for running a dbt project from a laptop or a CI runner through the gateway, instead of on Drakehouse's own workers. dbt-duckdb generates the SQL, as on the workers, and the adapter sends each statement over Flight SQL (ADBC) with a token. So the gateway checks every statement against the token's grants and logs it, like any SQL client. Use a personal token, or a project's CI token whose service account has a role with *Run SQL* and *write* on the target schema. The gateway accepts CI tokens as well as personal ones.
 
 ```bash
-pip install ./dbt-limnos
+pip install ./dbt-drakehouse
 ```
 
 ```yaml
@@ -245,9 +240,9 @@ shop:
   target: lake
   outputs:
     lake:
-      type: limnos
+      type: drakehouse
       uri: grpc+tls://lake.example.com:443
-      token: "{{ env_var('LIMNOS_TOKEN') }}"
+      token: "{{ env_var('DRAKEHOUSE_TOKEN') }}"
       tls_root_certs: ca.pem   # only for a private CA, such as the development stack's
       pool: bi                 # optional, on Helm: run on another pool's gateways (see Pools)
       database: lake
@@ -265,11 +260,11 @@ It signs in as the first admin through the edge, adds a project with a CI token,
 
 #### One run over several Quack servers
 
-A gateway with several Quack servers (`QUACK_URIS`) spreads one dbt run's models over them. dbt opens a transaction per model, and its query comment names the model (`"node_id": "model.shop.orders"`). dbt leaves the comment off `BEGIN`, `COMMIT` and seed inserts, so the adapter adds it. The adapter also sends a session id per dbt connection (the `x-limnos-session` header). A `BEGIN` with that header *pins* the model to a server: the gateway picks the server with the fewest pinned models, then the most free slots, among those that answer, run the gateway's DuckDB version and have the lake attached. It then holds that query slot and its Quack session until `COMMIT` or `ROLLBACK`. The model's statements run there, inside its transaction, each still checked against the token's grants. Statements outside a model, such as dbt's metadata queries, go to any server. A server takes at most one fewer pinned models than it has slots (`MAX_CONCURRENT_QUERIES`), so other clients' statements always find a slot. A `BEGIN` that finds every server at that cap waits up to `QUEUE_TIMEOUT` like any statement, then fails the model. So keep dbt's `threads` at or below `(MAX_CONCURRENT_QUERIES - 1) × servers`, or raise `QUEUE_TIMEOUT`.
+A gateway with several Quack servers (`QUACK_URIS`) spreads one dbt run's models over them. dbt opens a transaction per model, and its query comment names the model (`"node_id": "model.shop.orders"`). dbt leaves the comment off `BEGIN`, `COMMIT` and seed inserts, so the adapter adds it. The adapter also sends a session id per dbt connection (the `x-drakehouse-session` header). A `BEGIN` with that header *pins* the model to a server: the gateway picks the server with the fewest pinned models, then the most free slots, among those that answer, run the gateway's DuckDB version and have the lake attached. It then holds that query slot and its Quack session until `COMMIT` or `ROLLBACK`. The model's statements run there, inside its transaction, each still checked against the token's grants. Statements outside a model, such as dbt's metadata queries, go to any server. A server takes at most one fewer pinned models than it has slots (`MAX_CONCURRENT_QUERIES`), so other clients' statements always find a slot. A `BEGIN` that finds every server at that cap waits up to `QUEUE_TIMEOUT` like any statement, then fails the model. So keep dbt's `threads` at or below `(MAX_CONCURRENT_QUERIES - 1) × servers`, or raise `QUEUE_TIMEOUT`.
 
-Each model reads the lake as of its own `BEGIN`, so it sees every model that committed before it, on any server. When a server dies mid-model, the statement fails, dbt rolls back and marks the model as an error, and the models after it are skipped. A statement already running on the server can hang until the connection times out or the server restarts (22 seconds in the Compose test; on Kubernetes, where a deleted pod's name stops resolving, 60 to 80 seconds). `dbt retry` reruns them; the gateway takes the dead server out of rotation within seconds. Only a failure before `BEGIN` is retried by the gateway itself, on another server. A pin that waits 10 minutes for its next statement, as when the client died, is rolled back. With several gateway replicas, the edge sends all of a session's calls to one gateway (Caddy's `lb_policy header X-Limnos-Session`), since only that gateway holds its pins; calls without the header still go to any replica. When the gateways change (one stops, or the pool is scaled), the edge sends some sessions to another gateway, which has none of their pins. The adapter marks each statement it sends inside an open transaction (`/* limnos: in transaction */`), and a gateway refuses a marked statement it holds no pin for, so a model fails whole, for `dbt retry`, instead of running its remaining statements one transaction each.
+Each model reads the lake as of its own `BEGIN`, so it sees every model that committed before it, on any server. When a server dies mid-model, the statement fails, dbt rolls back and marks the model as an error, and the models after it are skipped. A statement already running on the server can hang until the connection times out or the server restarts (22 seconds in the Compose test; on Kubernetes, where a deleted pod's name stops resolving, 60 to 80 seconds). `dbt retry` reruns them; the gateway takes the dead server out of rotation within seconds. Only a failure before `BEGIN` is retried by the gateway itself, on another server. A pin that waits 10 minutes for its next statement, as when the client died, is rolled back. With several gateway replicas, the edge sends all of a session's calls to one gateway (Caddy's `lb_policy header X-Drakehouse-Session`), since only that gateway holds its pins; calls without the header still go to any replica. When the gateways change (one stops, or the pool is scaled), the edge sends some sessions to another gateway, which has none of their pins. The adapter marks each statement it sends inside an open transaction (`/* drakehouse: in transaction */`), and a gateway refuses a marked statement it holds no pin for, so a model fails whole, for `dbt retry`, instead of running its remaining statements one transaction each.
 
-The gateway logs each pin (`pin open: model.shop.orders on quack:quack-1:9494, session <id>`, and `pin close` with how long it was held). Its metrics show `limnos_gateway_models_pinned{server}` (now) and `limnos_gateway_models_total{server}`. To check it, in Compose:
+The gateway logs each pin (`pin open: model.shop.orders on quack:quack-1:9494, session <id>`, and `pin close` with how long it was held). Its metrics show `drakehouse_gateway_models_pinned{server}` (now) and `drakehouse_gateway_models_total{server}`. To check it, in Compose:
 
 ```bash
 make dbt-distributed-test
@@ -292,7 +287,7 @@ Limits:
 
 ### The edge and TLS
 
-The edge sends every Flight SQL call (the gRPC methods under `/arrow.flight.protocol.FlightService/`) to the gateway, and everything else to the admin panel, so one port and one certificate serve both. Docker Compose and the Helm chart use the same `deploy/helm/limnos/files/Caddyfile`. The gateway and the control plane have no published ports of their own.
+The edge sends every Flight SQL call (the gRPC methods under `/arrow.flight.protocol.FlightService/`) to the gateway, and everything else to the admin panel, so one port and one certificate serve both. Docker Compose and the Helm chart use the same `deploy/helm/drakehouse/files/Caddyfile`. The gateway and the control plane have no published ports of their own.
 
 To serve a real hostname with a Let's Encrypt certificate, set these in `.env` and run `make up`. The hostname's DNS must point at the machine, and port 443 must be reachable from the internet:
 
@@ -337,7 +332,7 @@ make exit-test
 make kind-exit-test
 ```
 
-`make exit-test` uses a fresh Compose project, `limnos-exit` by default (set `COMPOSE_PROJECT_NAME` to change it), and deletes its volumes first. `make kind-exit-test` creates a fresh kind cluster, also `limnos-exit` by default (set `KIND_CLUSTER`), deleting any cluster of that name first. Both build the images without the build cache, as on a new machine. With `PREBUILT=1`, `make kind-exit-test` instead loads `limnos/<name>:exit` images built beforehand, as a stand-in for pulling the published ones. They then install the client into a new virtual environment, and write and read a lake table through the edge. Both leave the stack running: stop it with `make down` or `make kind-down` with the same name.
+`make exit-test` uses a fresh Compose project, `drakehouse-exit` by default (set `COMPOSE_PROJECT_NAME` to change it), and deletes its volumes first. `make kind-exit-test` creates a fresh kind cluster, also `drakehouse-exit` by default (set `KIND_CLUSTER`), deleting any cluster of that name first. Both build the images without the build cache, as on a new machine. With `PREBUILT=1`, `make kind-exit-test` instead loads `drakehouse/<name>:exit` images built beforehand, as a stand-in for pulling the published ones. They then install the client into a new virtual environment, and write and read a lake table through the edge. Both leave the stack running: stop it with `make down` or `make kind-down` with the same name.
 
 Measured on 6 December 2026 on an Apple-silicon Mac with Docker Desktop:
 
@@ -350,46 +345,46 @@ Building the images from source takes most of the Compose time, set by the packa
 
 ### Kubernetes (Helm)
 
-The Helm chart in `deploy/helm/limnos` runs the same images, pulled from `ghcr.io/naaico-tech/limnos-<name>` at the chart's `appVersion` (set `<component>.image.repository` and `.tag` to use your own registry). The kind targets below build the images locally instead, with `deploy/k8s-tests/local-images.yaml`. By default it expects your own PostgreSQL and S3-compatible bucket, as a production install should have. Set `postgresql.host` and `s3.endpoint`, plus the password and keys under `secrets`; `values.yaml` lists the rest. For a trial, install with `-f deploy/helm/limnos/values-trial.yaml` instead: it adds a bundled PostgreSQL and RustFS, each a single pod with no replication or backups of its own.
+The Helm chart in `deploy/helm/drakehouse` runs the same images, pulled from `ghcr.io/naaico-tech/drakehouse-<name>` at the chart's `appVersion` (set `<component>.image.repository` and `.tag` to use your own registry). The kind targets below build the images locally instead, with `deploy/k8s-tests/local-images.yaml`. By default it expects your own PostgreSQL and S3-compatible bucket, as a production install should have. Set `postgresql.host` and `s3.endpoint`, plus the password and keys under `secrets`; `values.yaml` lists the rest. For a trial, install with `-f deploy/helm/drakehouse/values-trial.yaml` instead: it adds a bundled PostgreSQL and RustFS, each a single pod with no replication or backups of its own.
 
 ```bash
-helm install limnos deploy/helm/limnos -n limnos --create-namespace -f my-values.yaml
+helm install drakehouse deploy/helm/drakehouse -n drakehouse --create-namespace -f my-values.yaml
 ```
 
 What runs:
 
-- **Quack servers**, a StatefulSet per pool (`quack.replicas`), with a PodDisruptionBudget so drains take them one at a time. Each takes 75% of `resources.limits.memory` as its DuckDB memory limit and `resources.limits.cpu` (rounded down, at least 1) as its threads, unless `memoryLimit` or `threads` is set. Without a CPU limit, as by default, DuckDB runs a thread per node core, so a server can use idle cores beyond its request. A pool's own `memoryLimit` and `threads` win, then its own `resources`, then the global values. It spills to an `emptyDir` of `quack.spill.sizeLimit` (10Gi), and DuckDB stops spilling at 90% of that, so a statement fails before the pod is evicted. With `quack.spill.medium: Memory` the chart refuses to render if the spill size plus the memory limit is more than `resources.limits.memory`. `quack.caches` switches the caches.
+- **Quack servers**, a StatefulSet per pool (`quack.replicas`), with a PodDisruptionBudget so drains take them one at a time.
 - **Flight SQL gateways**, a StatefulSet per pool with two replicas and a PodDisruptionBudget (`gateway.replicas`). Every gateway attaches all of its pool's Quack servers and sends each statement to the least busy one. `gateway.maxConcurrentQueries` is per gateway and server, so a server can run up to that many times the pool's gateways at once: size its `memoryLimit` for that.
 - **dbt workers**, a Deployment scaled by a HorizontalPodAutoscaler on CPU, from 1 to 4 (`worker.autoscaling`); `values-trial.yaml` caps it at 2, since four dbt runs at once plus the rest of the stack overrun an 8 GB Docker VM. The autoscaler needs the cluster's metrics-server; without one it keeps the minimum. A stopping worker finishes its current run first, for up to `worker.terminationGracePeriodSeconds` (15 minutes; see [Upgrading](docs/upgrade.md)). One that loses PostgreSQL while it stops, as when its namespace is deleted along with the bundled PostgreSQL, exits within a minute and leaves its run for the dead-run sweep to fail. Set `worker.enabled: false` to run without workers.
 - **The control plane and the edge**, Deployments.
 - Optionally **PgBouncer** in front of PostgreSQL (`pgbouncer.enabled`), in transaction mode by default. The gateways, the workers, the control plane and Quack's DuckLake catalog then connect through it. Backups and restores still go straight to PostgreSQL. Transaction pooling suits them all: none keeps session state between transactions, their advisory locks are per transaction, and PgBouncer keeps track of the prepared statements the gateway (pgx) and the workers and control plane (psycopg) make. `make kind-pgbouncer-test` runs the full smoke suite through it on kind.
 
-**Pools.** `quack.pools` adds named pools of Quack servers, each with its own gateways, for example to keep a heavy team's queries off everyone else's servers. Each pool reads the same lake. A client picks a pool by sending the `X-Limnos-Pool: <name>` header with its Flight SQL calls; without the header it uses the default pool. The header picks servers, not permissions: what a user may read is still decided by their grants.
+**Pools.** `quack.pools` adds named pools of Quack servers, each with its own gateways, for example to keep a heavy team's queries off everyone else's servers. Each pool reads the same lake. A client picks a pool by sending the `X-Drakehouse-Pool: <name>` header with its Flight SQL calls; without the header it uses the default pool. The header picks servers, not permissions: what a user may read is still decided by their grants.
 
 These are generated on first install and kept on upgrade:
 
-- the PostgreSQL password, the S3 keys, the Quack token, the gateway's break-glass admin token and the first admin's password for the admin panel, all in the `<release>-limnos-secrets` Secret
-- the gateway's own PostgreSQL password, in the `<release>-limnos-gateway-db` Secret (`gateway.database`; PgBouncer's user list includes it when PgBouncer is on)
+- the PostgreSQL password, the S3 keys, the Quack token, the gateway's break-glass admin token and the first admin's password for the admin panel, all in the `<release>-drakehouse-secrets` Secret
+- the gateway's own PostgreSQL password, in the `<release>-drakehouse-gateway-db` Secret (`gateway.database`; PgBouncer's user list includes it when PgBouncer is on)
 - a private CA and the Quack servers' certificate, which the gateway uses to reach them over TLS; set `quack.tls.existingSecret` to bring your own (for example from cert-manager)
 
 The edge is the chart's way in, using the same Caddyfile as Docker Compose. It is a Service on port 443 serving Flight SQL (`grpc+tls://<host>:443`) and the admin panel (`https://<host>/`). It spreads Flight SQL calls over every ready gateway of the pool and stops sending to one that is going away. The gateway and the control plane stay cluster-internal. The Service is `ClusterIP` by default, so reach it with `kubectl port-forward`. Set `edge.service.type=LoadBalancer` (or `NodePort`) to expose it. The edge terminates TLS itself, so it needs no Ingress controller. Put any load balancer in front of it in TCP (passthrough) mode.
 
-By default the edge's certificate comes from its own private CA, generated on install. It covers the Service's names, `localhost` and `127.0.0.1`, plus any names in `edge.tls.hosts`. Clients trust `ca.crt` from the `<release>-limnos-edge-tls` Secret. For a real hostname, set `edge.tls.existingSecret` to a `kubernetes.io/tls` Secret for it, for example a cert-manager Certificate. For a release named `limnos`:
+By default the edge's certificate comes from its own private CA, generated on install. It covers the Service's names, `localhost` and `127.0.0.1`, plus any names in `edge.tls.hosts`. Clients trust `ca.crt` from the `<release>-drakehouse-edge-tls` Secret. For a real hostname, set `edge.tls.existingSecret` to a `kubernetes.io/tls` Secret for it, for example a cert-manager Certificate. For a release named `drakehouse`:
 
 ```bash
-kubectl get secret limnos-edge-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.pem
+kubectl get secret drakehouse-edge-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.pem
 ```
 
 ```bash
-kubectl get secret limnos-secrets -o jsonpath='{.data.gateway-admin-token}' | base64 -d
+kubectl get secret drakehouse-secrets -o jsonpath='{.data.gateway-admin-token}' | base64 -d
 ```
 
 ```bash
-kubectl get secret limnos-secrets -o jsonpath='{.data.control-admin-password}' | base64 -d
+kubectl get secret drakehouse-secrets -o jsonpath='{.data.control-admin-password}' | base64 -d
 ```
 
 ```bash
-kubectl port-forward svc/limnos-edge 8443:443
+kubectl port-forward svc/drakehouse-edge 8443:443
 ```
 
 Then open <https://localhost:8443> and sign in as `admin` with that password; you choose your own password at first sign-in. Create a personal token on the SQL tokens page and connect as in the Python example above, using `ca.pem` from the Secret. The gateway reads personal tokens from the control plane's tables in the catalog database.
@@ -412,27 +407,27 @@ With an external PostgreSQL or bucket, the chart doesn't know their addresses an
 
 **Upgrading.** [docs/upgrade.md](docs/upgrade.md) is the runbook: back up the catalog, try the new version on a shadow copy, then roll it out. Every component rolls without stopping the service.
 
-The `<release>-limnos-backup` CronJob dumps the catalog to the lake bucket every night at 03:00 UTC, the same way `make backup` does (`backup.schedule`; `backup.enabled=false` turns it off). To take a backup now:
+The `<release>-drakehouse-backup` CronJob dumps the catalog to the lake bucket every night at 03:00 UTC, the same way `make backup` does (`backup.schedule`; `backup.enabled=false` turns it off). To take a backup now:
 
 ```bash
-kubectl create job --from=cronjob/limnos-backup limnos-backup-now
+kubectl create job --from=cronjob/drakehouse-backup drakehouse-backup-now
 ```
 
-To restore one, stop the catalog's users first. Then run a Job from the suspended `<release>-limnos-restore` CronJob, which restores the latest backup. To restore a named one, first run `kubectl set env cronjob/limnos-restore -c download BACKUP=<file name>`. Then start everything again:
+To restore one, stop the catalog's users first. Then run a Job from the suspended `<release>-drakehouse-restore` CronJob, which restores the latest backup. To restore a named one, first run `kubectl set env cronjob/drakehouse-restore -c download BACKUP=<file name>`. Then start everything again:
 
 ```bash
-kubectl scale deploy/limnos-edge deploy/limnos-control deploy/limnos-worker statefulset/limnos-gateway statefulset/limnos-quack --replicas 0
-```
-
-```bash
-kubectl create job --from=cronjob/limnos-restore limnos-restore-1 && kubectl wait --for=condition=complete job/limnos-restore-1 --timeout 5m
+kubectl scale deploy/drakehouse-edge deploy/drakehouse-control deploy/drakehouse-worker statefulset/drakehouse-gateway statefulset/drakehouse-quack --replicas 0
 ```
 
 ```bash
-helm upgrade limnos deploy/helm/limnos --reuse-values
+kubectl create job --from=cronjob/drakehouse-restore drakehouse-restore-1 && kubectl wait --for=condition=complete job/drakehouse-restore-1 --timeout 5m
 ```
 
-With pools, scale their StatefulSets too (`limnos-quack-<pool>`, `limnos-gateway-<pool>`).
+```bash
+helm upgrade drakehouse deploy/helm/drakehouse --reuse-values
+```
+
+With pools, scale their StatefulSets too (`drakehouse-quack-<pool>`, `drakehouse-gateway-<pool>`).
 
 To try it on a throwaway [kind](https://kind.sigs.k8s.io) cluster you need Docker, `kind`, `helm` and `kubectl`:
 
@@ -498,11 +493,11 @@ kindnet enforces the policies with two gaps the tests work around: a new pod's f
 
 ## Contributing
 
-Bug reports from trying the development stack are the most useful help right now. Issues labelled [`good first issue`](https://github.com/naaico-tech/limnos/labels/good%20first%20issue) are a place to start. [CONTRIBUTING.md](CONTRIBUTING.md) covers the development setup, how to run each test suite and how to send a change. Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md). Report security problems privately, as [SECURITY.md](SECURITY.md) describes. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+Bug reports from trying the development stack are the most useful help right now. [CONTRIBUTING.md](CONTRIBUTING.md) covers the development setup, how to run each test suite and how to send a change. Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md). Report security problems privately, as [SECURITY.md](SECURITY.md) describes. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Trademarks
 
-Limnos is an independent project. It is not affiliated with DuckDB Labs, the DuckDB Foundation, or dbt Labs. DuckDB, DuckLake and dbt are the names of their respective owners.
+Drakehouse is an independent project. It is not affiliated with DuckDB Labs, the DuckDB Foundation, or dbt Labs. DuckDB, DuckLake and dbt are the names of their respective owners.
 
 ## Licence
 
