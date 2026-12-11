@@ -106,6 +106,8 @@ services:
       HTTP_METADATA_CACHE: ${QUACK_METADATA_CACHES:-true}  # S3 metadata and Parquet footer caches
       PARQUET_METADATA_CACHE: ${QUACK_METADATA_CACHES:-true}
     mem_limit: ${QUACK_MEM_CAP:-1g}
+    # On stop it finishes running statements for up to QUACK_DRAIN_SECONDS (25 by default), then exits.
+    stop_grace_period: 30s
     volumes:
       - tls:/tls:ro
     networks:

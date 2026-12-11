@@ -42,6 +42,8 @@ spec:
       securityContext:
         {{- include "limnos.podSecurityContext" . | nindent 8 }}
         fsGroup: 10001 # lets the server read its key from the 0440 Secret volume
+      # On SIGTERM a server finishes its running statements, up to 5 s before this ends (see server.py).
+      terminationGracePeriodSeconds: {{ .Values.quack.terminationGracePeriodSeconds }}
       # server.py exits if the catalog is unreachable.
       initContainers:
         {{- include "limnos.waitForPostgresql" . | nindent 8 }}
@@ -55,6 +57,8 @@ spec:
             {{- include "limnos.lakeEnv" . | nindent 12 }}
             - name: QUACK_TOKEN
               {{- include "limnos.secretEnv" (list . "quack-token") | nindent 14 }}
+            - name: QUACK_DRAIN_SECONDS
+              value: {{ max 1 (sub (int .Values.quack.terminationGracePeriodSeconds) 5) | quote }}
             - name: CONNECTOR_KEY
               {{- include "limnos.secretEnv" (list . "connector-key") | nindent 14 }}
             {{- /* Each setting: the pool's own, else from the pool's resources, else the global one, else from the
