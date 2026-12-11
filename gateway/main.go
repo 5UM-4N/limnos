@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
@@ -47,6 +48,9 @@ func main() {
 	slots, err := strconv.Atoi(getenv("MAX_CONCURRENT_QUERIES", "4"))
 	if err != nil || slots < 1 {
 		log.Fatal("MAX_CONCURRENT_QUERIES must be a positive whole number")
+	}
+	if runs.limit, err = time.ParseDuration(getenv("LONG_QUERY", "1s")); err != nil || runs.limit < 0 {
+		log.Fatal("LONG_QUERY must be a duration such as 1s, or 0 to treat every statement alike")
 	}
 	wait, err := time.ParseDuration(getenv("QUEUE_TIMEOUT", "30s"))
 	if err != nil || wait <= 0 {
@@ -165,10 +169,12 @@ func (s *server) session(ctx context.Context, q string, fn func(*sql.Conn) error
 	if checked {
 		first = "BEGIN TRANSACTION"
 	}
-	sl, conn, err := s.connect(ctx, first, false)
+	key := sha256.Sum256([]byte(q))
+	sl, conn, err := s.connect(ctx, first, runs.use(key))
 	if err != nil {
 		return err
 	}
+	ran := time.Now()
 	onSlot(ctx, sl)
 	if _, t := tainted.Load(sl.db); !checked {
 		tainted.Store(sl.db, true)
@@ -176,6 +182,7 @@ func (s *server) session(ctx context.Context, q string, fn func(*sql.Conn) error
 		cleanConns.Store(conn, true)
 	}
 	defer func() {
+		runs.put(key, time.Since(ran))
 		cleanConns.Delete(conn)
 		onSlot(ctx, nil)
 		disconnect(conn)
@@ -202,9 +209,9 @@ func (s *server) session(ctx context.Context, q string, fn func(*sql.Conn) error
 
 // connect takes a slot (for a pinned model if pin) and CONNECTs one of its connections, running
 // first there. A server that can't be reached leaves rotation and the next slot comes from another.
-func (s *server) connect(ctx context.Context, first string, pin bool) (*slot, *sql.Conn, error) {
+func (s *server) connect(ctx context.Context, first string, u use) (*slot, *sql.Conn, error) {
 	for { // ends: each failure takes a server out, and acquire fails once none is left
-		sl, err := s.pool.acquireFor(ctx, pin)
+		sl, err := s.pool.acquireFor(ctx, u)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -217,7 +224,7 @@ func (s *server) connect(ctx context.Context, first string, pin bool) (*slot, *s
 		if status.Code(err) == codes.Unavailable {
 			s.pool.setDown(sl.srv, true, err)
 		}
-		if pin {
+		if u == usePin {
 			s.pool.unpin(sl)
 		} else {
 			s.pool.release(sl)

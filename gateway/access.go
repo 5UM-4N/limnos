@@ -388,7 +388,7 @@ const snapshotSQL = "SELECT id FROM lake.current_snapshot()"
 // true today, as DoPutPreparedStatementUpdate runs one statement template per transaction.
 // shortcut: a lake recreated under a running gateway restarts snapshot ids, so restart gateways
 // after recreating a lake; add snapshot_time to the key if that ever happens in place.
-var checks = checkCache{m: map[[32]byte]checked{}}
+var checks = keyed[checked]{m: map[[32]byte]checked{}}
 
 // A Quack session belongs to a slot's DuckDB instance, not to one CONNECT: search_path, USE,
 // temporary views and macros set there outlive the statement. Checked callers can't set any (SET
@@ -403,24 +403,25 @@ type checked struct {
 	reads [][]string
 }
 
-type checkCache struct {
+// keyed is a map by statement hash, bounded at maxKeyed entries.
+type keyed[V any] struct {
 	mu sync.Mutex
-	m  map[[32]byte]checked
+	m  map[[32]byte]V
 }
 
-const maxChecks = 10000
+const maxKeyed = 10000
 
-func (c *checkCache) get(k [32]byte) (checked, bool) {
+func (c *keyed[V]) get(k [32]byte) (V, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	v, ok := c.m[k]
 	return v, ok
 }
 
-func (c *checkCache) put(k [32]byte, v checked) {
+func (c *keyed[V]) put(k [32]byte, v V) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.m) >= maxChecks { // shortcut: drops everything when full, use an LRU if the hit rate suffers
+	if len(c.m) >= maxKeyed { // shortcut: drops everything when full, use an LRU if the hit rate suffers
 		clear(c.m)
 	}
 	c.m[k] = v
