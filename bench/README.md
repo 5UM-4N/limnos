@@ -68,6 +68,8 @@ Load TPC-H into `lake.tpch` at scale factor `--sf` (default 1, about 6 million `
 python3 bench/bench.py tpch-load --sf 1
 ```
 
+`--layout sorted` then rebuilds `lineitem` and `orders` on the server, partitioned by year of their date (`l_shipdate`, `o_orderdate`) and sorted by it, as dbt builds a model with `partitioned_by` and `sorted_by`, to measure what that layout changes. The default, `plain`, keeps them in generated order. At SF 1 the server needs more memory than the defaults give it: the load ran a server with `QUACK_MEM_CAP=1g` out of memory, and the sorted rebuild needs headroom over `memory_limit` (see the main README's "Partitioning and sort order"). `QUACK_MEM_CAP=4g QUACK_MEMORY_LIMIT=1GB` loads both layouts.
+
 Run the 22 TPC-H queries on one session, one warm-up and then `--runs` timed runs each (default 20), reporting the median and p95 per query. With fewer than 20 runs it reports the slowest run (`max`) instead of p95:
 
 ```bash

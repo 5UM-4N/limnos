@@ -265,6 +265,26 @@ make dbt-gateway-smoke
 
 It signs in as the first admin through the edge, adds a project with a CI token, and gives the project's service account *Run SQL* and *write* on one schema. It then builds `examples/shop` twice with extra models and checks the results. Every model must hold the seed's rows exactly once, with no staging tables left behind. A model in a schema without a grant must fail with the gateway's refusal, and the statements must show in the statement log. It also checks that the gateway, control plane, PostgreSQL and Quack server can't be reached from that network.
 
+#### Partitioning and sort order
+
+DuckLake keeps min and max statistics for every file's columns, and a filtered query skips files whose range can't match. That only helps when a file holds a narrow range of the filter column. Data loaded in arrival order or in no particular order spreads every value across every file, so a filtered query reads the whole table. For a large model (millions of rows) that dashboards filter on, set dbt-duckdb's `partitioned_by` and `sorted_by`, on the workers and with `dbt-limnos` alike:
+
+```sql
+{{ config(partitioned_by='year(ordered_at)', sorted_by='ordered_at') }}
+```
+
+- `partitioned_by` writes a separate set of files per partition value, here per year, so a query filtering on the date reads only the matching years' files. Keep partitions coarse, such as a year or a month, or a column with few values: each partition of each write gets its own files, and many small files read more slowly than a few large ones.
+- `sorted_by` orders the rows within each file written, so a filter on that column reads only the matching row groups. Use the column most filters name, often the date, or the key a lookup uses. Sorting holds a write's rows in memory, beyond what DuckDB's `memory_limit` accounts for: a sorted rebuild of TPC-H SF 1's `lineitem` (6 million rows) ran a Quack server out of a 4 GB cap at `memory_limit` 2 GB, while it loaded within 1.4 GB at 1 GB, and partitioning alone stayed within 2 GB. Give servers that build large sorted models headroom over `memory_limit`, or build them in smaller incremental batches.
+- Both apply to `table` and `incremental` models and stay set on the table, so later inserts follow them. DuckLake sorts each write on its own, not the table as a whole, so each incremental batch is sorted within its own files.
+- The adapter sets no defaults: which column a model is filtered on is the project's choice, and partitioning a small model only adds files.
+
+`examples/shop`'s `stg_orders` sets both. `python3 bench/bench.py tpch-load --layout sorted` rebuilds TPC-H's `lineitem` and `orders` on the server partitioned by year and sorted by date, to compare against the default load. On TPC-H SF 1 (one Quack server, `memory_limit` 1 GB, 5 runs per query), it moved the sum of medians from 2.54 s to 2.35 s:
+
+- Queries filtering on a date range got faster: Q6 -71%, Q14 -74%, Q15 -67%, Q12 -44%, Q3 -42%. The dashboard mix's recent-orders queries halved, from about 20 ms to 10 ms at p50.
+- Queries that read whole tables by order key got slower: Q18 +90%, Q17 +48%, Q13 +23%, and the dashboard's order lookup by key +13% at one session. Generated order keeps each order's line items together; sorting by date scatters them.
+
+So sort by the column the model's heaviest filters name, and leave models read mostly by key or in full as they are.
+
 #### One run over several Quack servers
 
 A gateway with several Quack servers (`QUACK_URIS`) spreads one dbt run's models over them. dbt opens a transaction per model, and its query comment names the model (`"node_id": "model.shop.orders"`). dbt leaves the comment off `BEGIN`, `COMMIT` and seed inserts, so the adapter adds it. The adapter also sends a session id per dbt connection (the `x-limnos-session` header). A `BEGIN` with that header *pins* the model to a server: the gateway picks the server with the fewest pinned models, then the most free slots, among those that answer, run the gateway's DuckDB version and have the lake attached. It then holds that query slot and its Quack session until `COMMIT` or `ROLLBACK`. The model's statements run there, inside its transaction, each still checked against the token's grants. Statements outside a model, such as dbt's metadata queries, go to any server. A server takes at most one fewer pinned models and long statements together than it has slots (`MAX_CONCURRENT_QUERIES`), so other clients' short statements always find a slot. A `BEGIN` that finds every server at that cap waits up to `QUEUE_TIMEOUT` like any statement, then fails the model. So keep dbt's `threads` at or below `(MAX_CONCURRENT_QUERIES - 1) × servers`, or raise `QUEUE_TIMEOUT`.

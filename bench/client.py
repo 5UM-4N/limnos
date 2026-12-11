@@ -130,6 +130,11 @@ def tpch_local(path=":memory:", **config):
     return loc
 
 
+# --layout sorted: the large tables' DuckLake partitioning and sort order, as a dbt model would set them with
+# partitioned_by and sorted_by (see dbt-limnos/README.md).
+SORTED = {"lineitem": ("year(l_shipdate)", "l_shipdate"), "orders": ("year(o_orderdate)", "o_orderdate")}
+
+
 def tpch_load(args):
     """Generate TPC-H locally, then push each table into the lake through the Quack server."""
     loc = tpch_local("/tmp/tpch.duckdb")  # on disk: SF 1 doesn't fit the client's memory cap
@@ -144,6 +149,18 @@ def tpch_load(args):
         t0 = time.time()
         loc.execute(f"CREATE OR REPLACE TABLE s.lake.tpch.{t} AS SELECT * FROM tpch.main.{t}")
         times[t] = round(time.time() - t0, 1)
+    if args.layout == "sorted":
+        # Rebuilt on the server, as dbt-duckdb builds a model with partitioned_by and sorted_by.
+        con = session()
+        for t, (part, sort) in SORTED.items():
+            t0 = time.time()
+            con.execute(f"CREATE OR REPLACE TABLE lake.tpch.{t}__sorted AS SELECT * FROM lake.tpch.{t} LIMIT 0")
+            con.execute(f"ALTER TABLE lake.tpch.{t}__sorted SET PARTITIONED BY ({part})")
+            con.execute(f"ALTER TABLE lake.tpch.{t}__sorted SET SORTED BY ({sort})")
+            con.execute(f"INSERT INTO lake.tpch.{t}__sorted SELECT * FROM lake.tpch.{t}")
+            con.execute(f"DROP TABLE lake.tpch.{t}")
+            con.execute(f"ALTER TABLE lake.tpch.{t}__sorted RENAME TO {t}")
+            times[f"{t}_sorted"] = round(time.time() - t0, 1)
     return times
 
 
@@ -260,6 +277,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("mode", choices=["info", "server", "sql", "read", "write", "sessions", "tpch_load", "tpch", "dashboard"])
     p.add_argument("--sf", type=float, default=1)
+    p.add_argument("--layout", choices=["plain", "sorted"], default="plain")
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--sql")
     p.add_argument("--query", choices=list(QUERIES), default="cpu")

@@ -149,6 +149,15 @@ except Exception as e:
     got = str(e).splitlines()[0]
 check("good run's model is readable in the lake",
       got == [("alpha", 3, "49.75"), ("beta", 2, "45.00"), ("gamma", 1, "19.99")], got)
+layout = lake.sql("""
+    SELECT (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_partition_info p
+            WHERE p.table_id = t.table_id AND p.end_snapshot IS NULL),
+           (SELECT count(*) FROM __ducklake_metadata_lake.ducklake_sort_info o
+            WHERE o.table_id = t.table_id AND o.end_snapshot IS NULL)
+    FROM __ducklake_metadata_lake.ducklake_table t
+    JOIN __ducklake_metadata_lake.ducklake_schema s ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
+    WHERE s.schema_name = 'smoke_shop' AND t.table_name = 'stg_orders' AND t.end_snapshot IS NULL""").fetchall()
+check("the model's partitioned_by and sorted_by reached the lake through the gateway", layout == [(1, 1)], layout)
 
 status, worker_b, log, results, *_ = rows[runs["smoke-broken"]]
 check("broken project's run fails", status == "failed", status)
