@@ -35,7 +35,7 @@ from authlib.integrations.starlette_client import OAuth
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from psycopg import sql as pgsql
 from psycopg.rows import dict_row
@@ -217,6 +217,7 @@ CREATE TABLE IF NOT EXISTS control.statement_log (
 );
 CREATE INDEX IF NOT EXISTS statement_log_at ON control.statement_log (at);
 CREATE INDEX IF NOT EXISTS statement_log_user_at ON control.statement_log (user_id, at);
+ALTER TABLE control.statement_log ADD COLUMN IF NOT EXISTS quack text;  -- the worker it ran on; NULL if none
 -- Each gateway rewrites its own row every two seconds. stats has finished and failed (statements since it
 -- started) and servers: each Quack server it attaches, with uri, up (in rotation), slots, running and figures.
 -- queries has the statements it runs now, each with id, user_id (0: the break-glass token), username, sql,
@@ -1900,11 +1901,22 @@ def run_query(token, sql):
 HISTORY_ROWS = 100
 
 
-def history(conn, user):
-    """The latest statements the gateways logged: the user's own, or with platform.admin everyone's."""
-    return conn.execute("SELECT id, at, username, token_id, sql, rows, duration_ms, refused, error "
-                        "FROM control.statement_log WHERE user_id = %s OR %s ORDER BY at DESC, id DESC LIMIT %s",
-                        [user["id"], "platform.admin" in user["perms"], HISTORY_ROWS]).fetchall()
+OUTCOMES = {"ok": "NOT refused AND error IS NULL", "failed": "NOT refused AND error IS NOT NULL", "refused": "refused"}
+
+
+def history(conn, user, by="", outcome="", worker=""):
+    """The latest statements the gateways logged: the user's own, or with platform.admin everyone's, narrowed to
+    one user (by), outcome or worker when given."""
+    where, args = ["(user_id = %s OR %s)"], [user["id"], "platform.admin" in user["perms"]]
+    if by:
+        where.append("username = %s"), args.append(by)
+    if outcome in OUTCOMES:
+        where.append(OUTCOMES[outcome])
+    if worker:
+        where.append("quack = %s"), args.append(worker)
+    return conn.execute("SELECT id, at, username, token_id, sql, rows, duration_ms, refused, error, quack "
+                        f"FROM control.statement_log WHERE {' AND '.join(where)} ORDER BY at DESC, id DESC LIMIT %s",
+                        args + [HISTORY_ROWS]).fetchall()
 
 
 def browse(token):
@@ -1919,6 +1931,7 @@ def browse(token):
 
 
 def queries_page(request, conn, user, sql="", result=None, error=None, notice=None):
+    f = {k: request.query_params.get(k, "") for k in ("user", "outcome", "worker")}
     try:
         tables, tables_error = browse(session_token(conn, request, user)), None
     except Exception as e:
@@ -1927,7 +1940,11 @@ def queries_page(request, conn, user, sql="", result=None, error=None, notice=No
                          [user["id"]]).fetchall()
     return page(request, "queries.html", user, sql=sql, result=result, error=error, notice=notice, max_rows=QUERY_ROWS,
                 tables=tables, tables_error=tables_error, saved=saved,
-                history=history(conn, user), everyone="platform.admin" in user["perms"], keep_days=STATEMENT_LOG_DAYS)
+                history=history(conn, user, f["user"], f["outcome"], f["worker"]), filters=f,
+                workers=[r["quack"] for r in conn.execute(
+                    "SELECT DISTINCT quack FROM control.statement_log WHERE quack IS NOT NULL AND (user_id = %s OR %s) "
+                    "AND at > now() - interval '1 day' ORDER BY 1", [user["id"], "platform.admin" in user["perms"]]).fetchall()],
+                everyone="platform.admin" in user["perms"], keep_days=STATEMENT_LOG_DAYS)
 
 
 @app.get("/queries")
@@ -1951,6 +1968,58 @@ def run_sql(request: Request, conn: DB, sql: Annotated[str, Form()], user=need("
     except Exception as e:
         error = str(e).splitlines()[0]
     return queries_page(request, conn, user, sql=sql, result=result, error=error)
+
+
+@app.post("/queries/run")
+def run_sql_only(request: Request, conn: DB, sql: Annotated[str, Form()], user=need("sql.run")):
+    """The Queries page's editor runs through here: the result alone, as JSON, without the rest of the page."""
+    if not sql.strip():
+        bad("Write a query to run")
+    try:
+        columns, rows, truncated = run_query(session_token(conn, request, user), sql)
+        return JSONResponse(jsonable_encoder({"result": {"columns": columns, "rows": rows, "truncated": truncated}, "error": None}))
+    except Exception as e:
+        return JSONResponse({"result": None, "error": str(e).splitlines()[0]})
+
+
+@app.post("/queries/cancel")
+def cancel_sql(request: Request, conn: DB, sql: Annotated[str, Form()], user=need("sql.run")):
+    """Cancel the user's own running statements with exactly this SQL, as Kill does on Compute. A coordinator reports
+    what runs every two seconds, so for a moment after it starts a statement isn't found yet: the page asks again.
+    shortcut: the same SQL running twice for the same user, from here and a client, is cancelled in both."""
+    live = conn.execute("SELECT g.gateway, q->>'id' AS id FROM control.gateways g, jsonb_array_elements(g.queries) q "
+                        "WHERE g.seen_at > now() - interval '10 seconds' AND (q->>'user_id')::bigint = %s AND q->>'sql' = %s",
+                        [user["id"], sql[:4000]]).fetchall()
+    if not live:
+        raise HTTPException(404, "Not running, or not reported by its coordinator yet")
+    for q in live:
+        conn.execute("INSERT INTO control.query_kills (gateway, query_id, requested_by) VALUES (%s, %s, %s) "
+                     "ON CONFLICT DO NOTHING", [q["gateway"], q["id"], user["username"]])
+    audit(conn, user["username"], "query.kill", user["username"], sql=sql[:300])
+    return JSONResponse({"cancelled": len(live)})
+
+
+@app.get("/queries/{qid}")
+def query_detail(request: Request, conn: DB, qid: int, user=need("sql.run")):
+    """One statement from the log, whole: the user's own, or with platform.admin anyone's."""
+    row = conn.execute("SELECT l.id, l.at, l.username, l.token_id, t.name AS token, l.sql, l.rows, l.duration_ms, l.refused, "
+                       "l.error, l.quack FROM control.statement_log l LEFT JOIN control.api_tokens t ON t.id = l.token_id "
+                       "WHERE l.id = %s AND (l.user_id = %s OR %s)",
+                       [qid, user["id"], "platform.admin" in user["perms"]]).fetchone()
+    if not row:
+        raise HTTPException(404, "No such query in your history")
+    return page(request, "query.html", user, query=row)
+
+
+CODEMIRROR = (Path(__file__).with_name("templates") / "vendor" / "codemirror-5.65.21.js").read_bytes()
+
+
+@app.get("/vendor/codemirror-5.65.21.js")
+def codemirror():
+    """The SQL editor's library, about 490 KB: served once and cached for good, as its name changes with its version,
+    rather than inlined like DataTables into every Queries page."""
+    return Response(CODEMIRROR, media_type="text/javascript; charset=utf-8",
+                    headers={"Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"})
 
 
 @app.post("/queries/csv")

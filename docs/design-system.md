@@ -86,6 +86,13 @@ static files. Once it has a static route, serve `vendor/datatables-3.1.6.min.js`
 The vendored file is the package's `js/dataTables.min.js`, wrapped in `{% raw %}` so Jinja leaves it alone;
 to upgrade, replace it the same way and update the version in its name and in `tables.html`.
 
+The Queries page's editor is [CodeMirror](https://codemirror.net/5/) 5.65.21 (MIT), vendored as
+`vendor/codemirror-5.65.21.js`: the npm package's `lib/codemirror.js`, `mode/sql/sql.js`, `addon/hint/show-hint.js`
+and `addon/hint/sql-hint.js`, concatenated unchanged. At about 490 KB it is too big to inline, so the control plane
+serves it at `/vendor/codemirror-5.65.21.js`, cached for good; its CSS (9 KB) is inlined. To upgrade, rebuild the file
+the same way, rename it and its route with the new version, and update `queries.html`. Without it, the page falls back to
+the plain textarea and the form posts as before.
+
 ## Accessibility and phones
 
 - Keyboard: a Skip to content link comes first; focus is an accent-coloured outline on everything.

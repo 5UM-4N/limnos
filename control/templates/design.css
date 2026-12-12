@@ -223,6 +223,12 @@ details.menu label { display: flex; align-items: center; justify-content: space-
 .spark { display: block; width: 100%; height: 20px; margin-top: var(--dh-s1); }
 .spark polyline { fill: none; stroke: var(--dh-accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 
+/* Facts about one thing, label beside value. */
+dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: var(--dh-s1) var(--dh-s4); margin: var(--dh-s4) 0; }
+dl.facts dt { color: var(--dh-muted); } dl.facts dd { margin: 0; }
+/* A row of filters above a list, sent as a GET so the filtered view has its own address. */
+form.filters { display: flex; flex-wrap: wrap; align-items: end; gap: var(--dh-s3); margin: var(--dh-s3) 0; }
+
 /* ---------- Data explorer: the catalog tree beside the page ---------- */
 .data-layout { display: grid; grid-template-columns: minmax(12rem, 16rem) minmax(0, 1fr); gap: var(--dh-s6); align-items: start; }
 @media (max-width: 52rem) { .data-layout { grid-template-columns: minmax(0, 1fr); } }
