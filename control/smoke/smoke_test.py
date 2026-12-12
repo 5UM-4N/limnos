@@ -964,6 +964,39 @@ for _ in range(15):  # killed statements must free their query slots, not hold t
 check("and their gateways' query slots are free again", not busy, busy)
 hist = history(analyst, lambda h: any(e["sql"] == SLOW for e in h))
 check("the history records the kills", any(e["sql"] == SLOW and "killed by" in (e["error"] or "") for e in hist), hist[:1])
+killed = next((e for e in hist if e["sql"] == SLOW), {})
+check("and the worker each ran on", bool(killed.get("quack")), killed)
+status, body = analyst.get(f"/queries/{killed.get('id')}")
+check("a query's own page shows it whole", status == 200 and body["query"]["sql"] == SLOW and body["query"]["quack"], body)
+status, _ = other.get(f"/queries/{killed.get('id')}")
+check("but not to another user", status == 404, status)
+_, body = analyst.get("/queries?outcome=failed")
+check("the history filters by outcome", body["history"] and all(h["error"] and not h["refused"] for h in body["history"]),
+      body["history"][:2])
+_, body = analyst.get(f"/queries?worker={killed.get('quack')}")
+check("and by worker", body["history"] and all(h["quack"] == killed.get("quack") for h in body["history"]), body["history"][:2])
+
+print("Queries page editor:")
+status, body = analyst.post("/queries/run", sql="SELECT 42 AS answer")
+check("the editor's run returns the result alone", status == 200 and body["result"]["rows"] == [[42]] and "history" not in body, body)
+PANEL_SLOW = "SELECT max(hash(i)) + 1 FROM range(1000000000000) t(i)"
+ran = []
+threading.Thread(target=lambda: ran.append(analyst.post("/queries/run", sql=PANEL_SLOW)), daemon=True).start()
+for _ in range(20):  # its coordinator reports it within two seconds of starting
+    status, body = analyst.post("/queries/cancel", sql=PANEL_SLOW)
+    if status == 200:
+        break
+    time.sleep(1)
+check("Cancel finds the user's running query", status == 200 and body["cancelled"] >= 1, body)
+for _ in range(20):
+    if ran:
+        break
+    time.sleep(1)
+check("and ends it, naming who cancelled it", ran and f"killed by analyst-{SUFFIX}" in (ran[0][1].get("error") or ""), ran or "still running")
+status, _ = other.post("/queries/cancel", sql=PANEL_SLOW)
+check("another user's Cancel finds nothing", status == 404, status)
+status, page = analyst.get("/vendor/codemirror-5.65.21.js", html=True)
+check("the editor's library is served", status == 200 and "CodeMirror" in page[:2000], status)
 works("the gateway runs statements again afterwards", lambda: sql(token, "SELECT 1 AS x"), lambda got: got == [{"x": 1}])
 
 status, body = analyst.post(f"/tokens/{token_id}/revoke")
