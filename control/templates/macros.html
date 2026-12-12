@@ -39,3 +39,23 @@
   {% if manage %}<a class="tree-add" href="/connectors/new">+ Add source</a>{% endif %}
 </nav>
 {%- endmacro %}
+
+{#- A dbt project's lineage from manifest_graph(), boxes coloured by one run's results (lineage()). -#}
+{% macro lineage(lineage) -%}
+<div class="lineage">
+<svg width="{{ lineage.width + 2 }}" height="{{ lineage.height + 2 }}" viewBox="-1 -1 {{ lineage.width + 2 }} {{ lineage.height + 2 }}"
+     role="img" aria-label="Lineage of {{ lineage.boxes | length }} models, seeds, snapshots and sources">
+  {% for d in lineage.edges %}<path class="ln-edge" d="{{ d }}"/>{% endfor %}
+  {% for b in lineage.boxes %}
+  {% if b.href %}<a href="{{ b.href }}">{% endif %}
+  <g class="ln-node" data-status="{{ b.status }}" data-kind="{{ b.kind }}"{% if b.failed_tests %} data-tests="failed"{% endif %}
+     transform="translate({{ b.x }} {{ b.y }})">
+    <title>{{ b.uid }}: {{ b.status }}{% if b.failed_tests %}; failed: {{ b.failed_tests | join(', ') }}{% endif %}</title>
+    <rect width="190" height="30" rx="6"/><circle cx="14" cy="15" r="4"/>
+    <text x="26" y="19.5">{{ b.label }}</text>
+  </g>
+  {% if b.href %}</a>{% endif %}
+  {% endfor %}
+</svg>
+</div>
+{%- endmacro %}

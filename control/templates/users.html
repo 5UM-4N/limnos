@@ -8,28 +8,14 @@
 It works once, until <time>{{ invite.expires_at.strftime('%Y-%m-%d %H:%M') }}</time> UTC.</p>
 <div class="copy"><pre class="secret">{{ invite.link }}</pre></div>
 {% endif %}
-<table>
-  <tr><th>User</th><th>Roles</th><th>Effective permissions</th><th></th></tr>
-  {% for u in users %}
-  <tr>
-    <td>{{ u.username }}{% if u.disabled %} <span class="muted">(disabled)</span>{% endif %}
-        {% if u.kind == 'service' %}<br><span class="muted">service account for project {{ u.project }}</span>
-        {% elif u.must_change_password %}<br><span class="muted">must change password</span>{% endif %}</td>
-    <td>
-      <form method="post" action="/users/{{ u.id }}/roles">
-        {% for r in roles %}
-        <label><input type="checkbox" name="roles" value="{{ r.name }}" {{ 'checked' if r.name in u.roles }}> {{ r.label }}</label><br>
-        {% endfor %}
-        <button>Save roles</button>
-      </form>
-    </td>
-    <td>{% for p in u.permissions %}{{ PERMISSIONS[p] }}<br>{% else %}<span class="muted">none</span>{% endfor %}</td>
-    <td>{% if u.id != me.id %}
-      <form class="inline" method="post" action="/users/{{ u.id }}/{{ 'enable' if u.disabled else 'disable' }}"><button>{{ 'Enable' if u.disabled else 'Disable' }}</button></form>
-      {% if u.kind != 'service' %}<form class="inline" method="post" action="/users/{{ u.id }}/delete"><button data-confirm="Delete the user {{ u.username }}? This can't be undone.">Delete</button></form>{% endif %}
-    {% endif %}</td>
-  </tr>
-  {% endfor %}
+<table data-table>
+  <thead><tr><th>User</th><th data-dh-filter>Kind</th><th>Roles</th><th data-dh-filter>State</th></tr></thead>
+  <tbody>{% for u in users %}
+  <tr><td><a href="/users/{{ u.id }}">{{ u.username }}</a>{% if u.id == me.id %} <span class="muted">(you)</span>{% endif %}</td>
+    <td>{% if u.kind == 'service' %}service account{% if u.project %} for <a href="/projects/{{ u.project_id }}">{{ u.project }}</a>{% endif %}{% else %}person{% endif %}</td>
+    <td>{% for r in u.roles %}<a href="/roles/{{ r }}">{{ r }}</a>{{ ', ' if not loop.last }}{% else %}<span class="muted">none</span>{% endfor %}</td>
+    <td>{% if u.disabled %}<span class="badge disabled">disabled</span>{% elif u.must_change_password %}must change password{% else %}active{% endif %}</td></tr>
+  {% endfor %}</tbody>
 </table>
 <h2>Invite links</h2>
 {% if invites %}

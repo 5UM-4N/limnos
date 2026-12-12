@@ -875,6 +875,19 @@ def users(request: Request, conn: DB, user=need("users.manage")):
     return users_page(request, conn, user)
 
 
+@app.get("/users/{uid:int}")
+def user_detail(request: Request, conn: DB, uid: int, user=need("users.manage")):
+    u = conn.execute(USERS + "WHERE u.id = %s GROUP BY u.id", [uid]).fetchone()
+    if not u:
+        raise HTTPException(404, "No such user")
+    tokens = conn.execute("SELECT id, name, hint, created_at, expires_at, expires_at <= now() AS expired, last_used_at, "
+                          "session_hash IS NOT NULL AS session FROM control.api_tokens WHERE user_id = %s "
+                          "ORDER BY id DESC", [uid]).fetchall()
+    events = conn.execute("SELECT at, actor, action, target, detail FROM control.audit_log "
+                          "WHERE actor = %s OR target = %s ORDER BY id DESC LIMIT 50", [u["username"]] * 2).fetchall()
+    return page(request, "user.html", user, user=u, roles=all_roles(conn), tokens=tokens, events=events)
+
+
 def users_page(request, conn, user, invite=None):
     rows = conn.execute(USERS + "GROUP BY u.id ORDER BY u.kind, u.username").fetchall()
     invites = conn.execute("SELECT id, username, roles, created_by, created_at, expires_at, used_at, revoked_at, "
@@ -897,7 +910,7 @@ def create_user(request: Request, conn: DB, username: Annotated[str, Form()], pa
         for r in roles:
             conn.execute("INSERT INTO control.user_roles VALUES (%s, %s)", [uid, r])
         audit(conn, user["username"], "user.create", username, roles=roles)
-    return done(request, "/users", id=uid)
+    return done(request, f"/users/{uid}", id=uid)
 
 
 @app.post("/users/{uid}/roles")
@@ -913,7 +926,7 @@ def set_roles(request: Request, conn: DB, uid: int, roles: Annotated[list[str], 
         for r in roles:
             conn.execute("INSERT INTO control.user_roles VALUES (%s, %s)", [uid, r])
         audit(conn, user["username"], "user.roles", target["username"], before=target["roles"], after=roles)
-    return done(request, "/users", ok=True)
+    return done(request, f"/users/{uid}", ok=True)
 
 
 @app.post("/users/{uid}/{action}")
@@ -934,7 +947,7 @@ def change_user(request: Request, conn: DB, uid: int, action: str, user=need("us
             if action == "disable":
                 conn.execute("DELETE FROM control.sessions WHERE user_id = %s", [uid])
         audit(conn, user["username"], f"user.{action}", target["username"])
-    return done(request, "/users", ok=True)
+    return done(request, "/users" if action == "delete" else f"/users/{uid}", ok=True)
 
 
 # ---------- invite links ----------
@@ -1016,11 +1029,38 @@ def accept_invite(request: Request, conn: DB, token: str, password: Annotated[st
     return done(request, "/login", ok=True, username=inv["username"])
 
 
+AUDIT_FILTERS = ("actor", "action", "target")
+
+
 @app.get("/audit")
 def audit_log(request: Request, conn: DB, user=need("audit.view")):
+    """The latest 500 entries, filtered by who, what (an action or its kind, as "user") and target, each exactly."""
+    f = {k: request.query_params.get(k, "").strip() for k in AUDIT_FILTERS}
+    where = ["actor = %(actor)s"] * bool(f["actor"]) + ["target = %(target)s"] * bool(f["target"])
+    if f["action"]:
+        where.append("(action = %(action)s OR action LIKE %(kind)s)")
     rows = conn.execute("SELECT at, actor, action, target, detail FROM control.audit_log "
-                        "ORDER BY id DESC LIMIT 500").fetchall()
-    return page(request, "audit.html", user, entries=rows)
+                        f"{'WHERE ' + ' AND '.join(where) if where else ''} ORDER BY id DESC LIMIT 500",
+                        {**f, "kind": f["action"].replace("%", "").replace("_", r"\_") + ".%"}).fetchall()
+    links = audit_links(conn, user)
+    for r in rows:
+        r["href"] = links(r["action"], r["target"])
+    actions = [a["action"] for a in conn.execute("SELECT DISTINCT action FROM control.audit_log ORDER BY 1").fetchall()]
+    return page(request, "audit.html", user, entries=rows, filters=f, actions=actions,
+                kinds=sorted({a.split(".")[0] for a in actions}))
+
+
+def audit_links(conn, user):
+    """Where an entry's target has a page: users, roles and projects by name, for those who may open those pages."""
+    pages = {}
+    if "users.manage" in user["perms"]:
+        pages["user"] = {r["username"]: f"/users/{r['id']}" for r in conn.execute("SELECT id, username FROM control.users")}
+        pages["role"] = {r["name"]: f"/roles/{r['name']}" for r in conn.execute("SELECT name FROM control.roles")}
+    if "view" in user["perms"]:
+        pages["project"] = {r["name"]: f"/projects/{r['id']}" for r in conn.execute("SELECT id, name FROM control.projects")}
+    kinds = {"user": "user", "invite": "user", "token": "user", "service_account": "user",
+             "role": "role", "grant": "role", "project": "project", "run": "project", "schedule": "project"}
+    return lambda action, target: pages.get(kinds.get(action.split(".")[0]), {}).get(target)
 
 
 # ---------- projects, schedules and runs ----------
@@ -1066,17 +1106,81 @@ def new_token(request: Request, user=need("sql.run")):
     return page(request, "token_new.html", user)
 
 
-def projects_page(request, conn, user, webhook=None):
-    rows = conn.execute("SELECT p.id, p.name, p.kind, p.git_url, p.git_ref, p.target_schema, p.created_at, "
-                        "       u.username AS service_account, p.webhook_secret IS NOT NULL AS webhook "
-                        "FROM control.projects p LEFT JOIN control.users u ON u.id = p.service_user_id "
-                        "ORDER BY p.name").fetchall()
+PROJECTS = ("SELECT p.id, p.name, p.kind, p.git_url, p.git_ref, p.target_schema, p.created_at, p.service_user_id, "
+            "       u.username AS service_account, p.webhook_secret IS NOT NULL AS webhook, "
+            "       (SELECT row_to_json(r) FROM (SELECT id, status, queued_at FROM control.runs "
+            "        WHERE project_id = p.id ORDER BY id DESC LIMIT 1) r) AS last_run "
+            "FROM control.projects p LEFT JOIN control.users u ON u.id = p.service_user_id ")
+
+
+def projects_page(request, conn, user):
+    rows = conn.execute(PROJECTS + "ORDER BY p.name").fetchall()
     for r in rows:
         r["git_url"] = safe_url(r["git_url"])
     schedules = conn.execute("SELECT s.id, s.project_id, p.name AS project, s.cron, s.next_run_at "
                              "FROM control.schedules s JOIN control.projects p ON p.id = s.project_id "
                              "ORDER BY p.name, s.id").fetchall()
-    return page(request, "projects.html", user, projects=rows, schedules=schedules, webhook=webhook)
+    return page(request, "projects.html", user, projects=rows, schedules=schedules)
+
+
+MATRIX_RUNS = 12
+
+
+def run_matrix(runs):
+    """Each model, seed, snapshot and test of the project by its last runs, oldest first, so one that fails now and
+    then shows as a row with red in it. A cell is the node's status in that run, or None where the run didn't have it."""
+    runs = runs[::-1]
+    rows = {}
+    for i, r in enumerate(runs):
+        for x in r["results"] or []:
+            rows.setdefault(x["unique_id"], [None] * len(runs))[i] = x["status"]
+    kind = {"model": 0, "seed": 1, "snapshot": 2, "test": 3}
+    order = sorted(rows, key=lambda uid: (kind.get(uid.split(".")[0], 4), uid.split(".")[-1]))
+    return {"runs": [{"id": r["id"], "status": r["status"]} for r in runs],
+            "rows": [{"uid": uid, "name": uid.split(".")[-1], "kind": uid.split(".")[0], "cells": rows[uid]} for uid in order]}
+
+
+PROJECT_TABS = ("runs", "schedule", "lineage", "settings", "tokens")
+
+
+@app.get("/projects/{pid:int}")
+def project(request: Request, conn: DB, pid: int, tab: str = "runs", user=need("view", token=True)):
+    own_project(user, pid)
+    return project_page(request, conn, user, pid, tab)
+
+
+def project_page(request, conn, user, pid, tab="runs", webhook=None, new_token=None):
+    if tab not in PROJECT_TABS:
+        raise HTTPException(404, "No such tab")
+    if tab == "tokens" and "users.manage" not in user["perms"]:
+        raise HTTPException(403, "CI tokens need the permission to manage users")
+    p = conn.execute(PROJECTS + "WHERE p.id = %s", [pid]).fetchone()
+    if not p:
+        raise HTTPException(404, "No such project")
+    p["git_url"] = safe_url(p["git_url"])
+    data = {"tab": tab, "webhook": webhook, "new_token": new_token, "visible": sees_project(conn, user, p["target_schema"])}
+    if tab == "runs":
+        data["runs"] = conn.execute(RUNS + "WHERE r.project_id = %s ORDER BY r.id DESC LIMIT 50", [pid]).fetchall()
+        data["matrix"] = run_matrix(conn.execute(
+            "SELECT id, status, results FROM control.runs WHERE project_id = %s AND results IS NOT NULL "
+            "ORDER BY id DESC LIMIT %s", [pid, MATRIX_RUNS]).fetchall())
+    elif tab == "schedule":
+        data["schedules"] = conn.execute("SELECT id, cron, next_run_at FROM control.schedules WHERE project_id = %s "
+                                         "ORDER BY id", [pid]).fetchall()
+    elif tab == "lineage" and data["visible"]:  # the manifest shows the project's SQL, as on a run page
+        last = conn.execute("SELECT id, results, artifact_prefix FROM control.runs WHERE project_id = %s "
+                            "AND 'manifest.json' = ANY(artifacts) ORDER BY id DESC LIMIT 1", [pid]).fetchone()
+        data["lineage_run"], data["lineage"], data["lineage_error"] = last and last["id"], None, None
+        if last:
+            try:
+                data["lineage"] = lineage(manifest_graph(last["artifact_prefix"]), last["results"])
+            except (OSError, ValueError, KeyError) as e:
+                data["lineage_error"] = str(e).splitlines()[0] if str(e) else type(e).__name__
+    elif tab == "tokens":
+        data["tokens"] = conn.execute("SELECT id, name, hint, created_at, expires_at, expires_at <= now() AS expired, "
+                                      "last_used_at FROM control.api_tokens WHERE user_id = %s ORDER BY id DESC",
+                                      [p["service_user_id"]]).fetchall()
+    return page(request, "project.html", user, project=p, **data)
 
 
 @app.post("/projects")
@@ -1099,7 +1203,7 @@ def create_project(request: Request, conn: DB, name: Annotated[str, Form()], git
         audit(conn, user["username"], "project.create", name, git_url=safe_url(git_url), git_ref=git_ref,
               target_schema=target_schema)
         sid, sname = add_service_account(conn, user["username"], pid, name)
-    return done(request, "/projects", id=pid, service_account={"id": sid, "username": sname})
+    return done(request, f"/projects/{pid}", id=pid, service_account={"id": sid, "username": sname})
 
 
 @app.post("/projects/{pid}/run")
@@ -1124,7 +1228,7 @@ def new_webhook_secret(request: Request, conn: DB, pid: int, user=need("projects
     hook = {"project": p["name"], "url": str(request.url_for("webhook", pid=pid)), "secret": secret}
     if wants_json(request):
         return JSONResponse(hook)
-    return projects_page(request, conn, user, webhook=hook)
+    return project_page(request, conn, user, pid, "settings", webhook=hook)
 
 
 WEBHOOK_MAX_BYTES = 25 * 1024 * 1024  # GitHub's own limit on a webhook payload
@@ -1197,18 +1301,18 @@ def create_schedule(request: Request, conn: DB, project_id: Annotated[int, Form(
         sid = conn.execute("INSERT INTO control.schedules (project_id, cron, next_run_at) VALUES (%s, %s, %s) "
                            "RETURNING id", [project_id, cron_expr, next_run]).fetchone()["id"]
         audit(conn, user["username"], "schedule.create", p["name"], schedule=sid, cron=cron_expr)
-    return done(request, "/projects", id=sid, next_run_at=next_run)
+    return done(request, f"/projects/{project_id}?tab=schedule", id=sid, next_run_at=next_run)
 
 
 @app.post("/schedules/{sid}/delete")
 def delete_schedule(request: Request, conn: DB, sid: int, user=need("projects.manage")):
     with conn.transaction():
         s = conn.execute("DELETE FROM control.schedules s USING control.projects p WHERE s.id = %s "
-                         "AND p.id = s.project_id RETURNING p.name, s.cron", [sid]).fetchone()
+                         "AND p.id = s.project_id RETURNING p.id, p.name, s.cron", [sid]).fetchone()
         if not s:
             raise HTTPException(404, "No such schedule")
         audit(conn, user["username"], "schedule.delete", s["name"], schedule=sid, cron=s["cron"])
-    return done(request, "/projects", ok=True)
+    return done(request, f"/projects/{s['id']}?tab=schedule", ok=True)
 
 
 # ---------- connectors ----------
@@ -2267,7 +2371,7 @@ def create_project_token(request: Request, conn: DB, pid: int, name: Annotated[s
     new = issue_token(conn, user["username"], p["service_user_id"], p["username"], name, expires_minutes)
     if wants_json(request):
         return JSONResponse(jsonable_encoder({**new, "username": p["username"]}))
-    return tokens_page(request, conn, user, new_token=new)
+    return project_page(request, conn, user, pid, "tokens", new_token=new)
 
 
 @app.post("/tokens/{tid}/revoke")
@@ -2322,6 +2426,42 @@ def roles(request: Request, conn: DB, user=need("users.manage")):
     return page(request, "roles.html", user, roles=rows, connectors=connectors)
 
 
+@app.get("/roles/{name}")
+def role(request: Request, conn: DB, name: str, user=need("users.manage")):
+    r = role_or_404(conn, name)
+    grants = conn.execute("SELECT id, schema_name, table_name, privilege FROM control.data_grants WHERE role = %s "
+                          "ORDER BY schema_name, table_name NULLS FIRST, privilege", [name]).fetchall()
+    sources = [g["connector"] for g in conn.execute(
+        "SELECT connector FROM control.connector_grants WHERE role = %s ORDER BY 1", [name]).fetchall()]
+    members = conn.execute("SELECT u.id, u.username, u.kind, u.disabled FROM control.user_roles ur "
+                           "JOIN control.users u ON u.id = ur.user_id WHERE ur.role = %s ORDER BY u.username", [name]).fetchall()
+    connectors = [c["name"] for c in conn.execute(
+        "SELECT name FROM control.connectors WHERE role = 'source' ORDER BY name").fetchall()]
+    reach, reach_error = role_reach(grants), None
+    try:
+        tables = lake_tables()
+    except Exception as e:
+        tables, reach_error = [], str(e).splitlines()[0]
+    can = [{**t, "privilege": reach(t["schema_name"], t["table_name"])} for t in tables]
+    return page(request, "role.html", user, role=r, grants=grants, sources=sources, members=members,
+                connectors=connectors, reads=[t for t in can if t["privilege"]], reads_error=reach_error,
+                unmatched=[g for g in grants if not any(t["privilege"] and grant_covers(g, t) for t in can)])
+
+
+def grant_covers(g, t):
+    """Whether a data grant reaches a lake table; the coordinator compares names in lower case."""
+    return (g["schema_name"].lower() == t["schema_name"].lower()
+            and (g["table_name"] is None or g["table_name"].lower() == t["table_name"].lower()))
+
+
+def role_reach(grants):
+    """For a lake table, what the role's grants allow on it: 'write' (read and write), 'read', or None."""
+    def reach(schema, table):
+        found = {g["privilege"] for g in grants if grant_covers(g, {"schema_name": schema, "table_name": table})}
+        return "write" if "write" in found else "read" if found else None
+    return reach
+
+
 @app.post("/roles")
 def create_role(request: Request, conn: DB, name: Annotated[str, Form()], label: Annotated[str, Form()],
                 permissions: Annotated[list[str], Form()] = [], user=need("users.manage")):
@@ -2335,7 +2475,7 @@ def create_role(request: Request, conn: DB, name: Annotated[str, Form()], label:
             raise HTTPException(409, "A role with that name exists")
         conn.execute("INSERT INTO control.roles (name, label, permissions) VALUES (%s, %s, %s)", [name, label, permissions])
         audit(conn, user["username"], "role.create", name, label=label, permissions=permissions)
-    return done(request, "/roles", name=name)
+    return done(request, f"/roles/{name}", name=name)
 
 
 @app.post("/roles/{name}/permissions")
@@ -2346,7 +2486,7 @@ def set_role_permissions(request: Request, conn: DB, name: str, permissions: Ann
         role = role_or_404(conn, name, custom=True)
         conn.execute("UPDATE control.roles SET permissions = %s WHERE name = %s", [permissions, name])
         audit(conn, user["username"], "role.permissions", name, before=role["permissions"], after=permissions)
-    return done(request, "/roles", ok=True)
+    return done(request, f"/roles/{name}", ok=True)
 
 
 @app.post("/roles/{name}/delete")
@@ -2374,7 +2514,7 @@ def add_grant(request: Request, conn: DB, name: str, schema: Annotated[str, Form
         if not row:
             raise HTTPException(409, "The role already has that grant")
         audit(conn, user["username"], "grant.add", name, schema=schema, table=table, privilege=privilege)
-    return done(request, "/roles", id=row["id"])
+    return done(request, f"/roles/{name}", id=row["id"])
 
 
 @app.post("/roles/{name}/connector-grants")
@@ -2388,7 +2528,7 @@ def add_connector_grant(request: Request, conn: DB, name: str, connector: Annota
                             "ON CONFLICT DO NOTHING RETURNING role", [name, connector]).fetchone():
             raise HTTPException(409, "The role already reads that connector")
         audit(conn, user["username"], "grant.add", name, connector=connector, privilege="read")
-    return done(request, "/roles", ok=True)
+    return done(request, f"/roles/{name}", ok=True)
 
 
 @app.post("/roles/{name}/connector-grants/{connector}/delete")
@@ -2398,7 +2538,7 @@ def delete_connector_grant(request: Request, conn: DB, name: str, connector: str
                             [name, connector]).fetchone():
             raise HTTPException(404, "No such grant")
         audit(conn, user["username"], "grant.remove", name, connector=connector, privilege="read")
-    return done(request, "/roles", ok=True)
+    return done(request, f"/roles/{name}", ok=True)
 
 
 @app.post("/grants/{gid}/delete")
@@ -2410,4 +2550,4 @@ def delete_grant(request: Request, conn: DB, gid: int, user=need("users.manage")
             raise HTTPException(404, "No such grant")
         audit(conn, user["username"], "grant.remove", g["role"], schema=g["schema_name"], table=g["table_name"],
               privilege=g["privilege"])
-    return done(request, "/roles", ok=True)
+    return done(request, f"/roles/{g['role']}", ok=True)

@@ -43,7 +43,9 @@ other accent colours. Text on every surface meets WCAG AA (4.5:1) in both themes
 
 - **Buttons** are quiet outlines. The main action of a form is filled with the accent: a button directly in a `<form>` or
   in a `<fieldset>`, or one with class `primary` (Run now). A button whose action can't be undone gets
-  `data-confirm="Question?"`: it asks before the form is sent and turns red on hover.
+  `data-confirm="Question?"`: it asks before the form is sent and turns red on hover. The question opens in
+  the page's own dialog (`#confirm` in `base.html`), with Cancel focused and the button's label on the red button. Name
+  the object and what happens to it: "Delete the role Analyst? Its 3 users lose what it grants."
 - **Forms** that add something are a `<fieldset>` with a `<legend>`. Every control has a `<label>` (or an
   `aria-label` when a visible one would repeat the column header).
 - **Status** of a run, a dbt node or a statement is a badge: `<span class="badge success|failed|error|pass|fail|queued|running|warn">`.
