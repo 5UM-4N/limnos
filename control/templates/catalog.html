@@ -1,11 +1,11 @@
 {% extends "base.html" %}
-{% block title %}Catalog{% endblock %}
+{% block title %}Sources{% endblock %}
 {% block main %}
-<h1>Catalog</h1>
-<p class="muted">Data sources outside the lake that can be queried through the gateway, each as a catalog of its name, and the roles
+<h1>Sources</h1>
+<p class="muted">Databases outside the lake that can be queried through the coordinator, each as a catalog of its name, and the roles
 that may read each. You see the tables of the sources you may read. To read another, ask whoever manages users to give you one of its roles.
 For the lake's own tables, see <a href="/lake">Lake</a>.</p>
-{% if error %}<p class="error" role="alert">Could not ask the Quack servers what they have mounted: {{ error }}</p>{% endif %}
+{% if error %}<p class="error" role="alert">Could not ask the workers what they have mounted: {{ error }}</p>{% endif %}
 {% for s in sources %}
 <section>
   <h2><code>{{ s.name }}</code>

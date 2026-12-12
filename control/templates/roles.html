@@ -1,9 +1,10 @@
 {% extends "base.html" %}
 {% block title %}Roles{% endblock %}
 {% block main %}
-<h1>Roles</h1>
+{% import "macros.html" as ui %}
+{{ ui.head('Roles', '/roles/new', 'Add role') }}
 <p class="muted">Roles only add access. A role's data grants let its users read, or read and write, a lake schema
-or one table in it, through the gateway, or read a source connector's whole catalog. Platform admins can read and
+or one table in it, through the coordinator, or read a source's whole catalog. Platform admins can read and
 write everything.</p>
 <table>
   <tr><th>Role</th><th>Platform permissions</th><th>Data grants</th></tr>
@@ -49,13 +50,4 @@ write everything.</p>
   </tr>
   {% endfor %}
 </table>
-<form method="post" action="/roles">
-  <fieldset>
-    <legend>Add a role</legend>
-    <label>Name <input type="text" name="name" required pattern="[a-z][a-z0-9_]{0,62}" placeholder="sales_reader"></label>
-    <label>Label <input type="text" name="label" required placeholder="Sales reader"></label><br>
-    {% for key, text in PERMISSIONS.items() if key != 'platform.admin' %}<label><input type="checkbox" name="permissions" value="{{ key }}"> {{ text }}</label>{% endfor %}<br>
-    <button>Add role</button> <span class="muted">Add data grants once it exists.</span>
-  </fieldset>
-</form>
 {% endblock %}

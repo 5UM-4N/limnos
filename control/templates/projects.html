@@ -1,7 +1,8 @@
 {% extends "base.html" %}
-{% block title %}Projects{% endblock %}
+{% block title %}dbt projects{% endblock %}
 {% block main %}
-<h1>Projects</h1>
+{% import "macros.html" as ui %}
+{{ ui.head('dbt projects', '/projects/new' if 'projects.manage' in me.perms, 'Add project') }}
 {% if webhook %}
 <p><strong>Webhook for {{ webhook.project }}. Copy the secret now: it won't be shown again.</strong></p>
 <p>In GitHub: Settings → Webhooks → Add webhook, payload URL <code>{{ webhook.url }}</code>, content type
@@ -22,17 +23,17 @@ this secret as the secret token, push events.</p>
   {% endfor %}
 </table>
 {% else %}
-<p class="muted">No projects yet.{% if 'projects.manage' in me.perms %} Add a dbt project's Git repository below.{% endif %}</p>
+<p class="muted">No projects yet.{% if 'projects.manage' in me.perms %} <a href="/projects/new">Add a dbt project</a> from its Git repository.{% endif %}</p>
 {% endif %}
 <p class="muted">Each project runs as its own service account. A run starts only if that account's roles grant
 write on every schema and table the project builds{% if 'users.manage' in me.perms %}; give it a role with those grants on the <a href="/roles">Roles</a> and <a href="/users">Users</a> pages{% endif %}.
 With a webhook, a push to the project's ref queues a run; pushes to other branches are ignored.{% if 'users.manage' in me.perms %}
 A CI token (90 days) lets CI queue a run of this project and read its runs, with
 <code>Authorization: Bearer &lt;token&gt;</code>, if the service account's roles allow it.
-It also works with the gateway, for dbt run from outside with dbt-limnos, if those roles include Run SQL.
-Revoke it on the <a href="/tokens">SQL tokens</a> page.{% endif %}</p>
+It also works with the coordinator, for dbt run from outside with dbt-limnos, if those roles include Run SQL.
+Revoke it on the <a href="/tokens">Tokens</a> page.{% endif %}</p>
 <h2>Schedules</h2>
-<p class="muted">Cron expressions in UTC: minute hour day month weekday.</p>
+<p class="muted">Cron expressions in UTC: minute hour day month weekday.{% if 'projects.manage' in me.perms and projects %} <a href="/schedules/new">Add a schedule</a>.{% endif %}</p>
 {% if schedules %}
 <table>
   <tr><th>Project</th><th>Cron</th><th>Next run (UTC)</th><th></th></tr>
@@ -43,27 +44,5 @@ Revoke it on the <a href="/tokens">SQL tokens</a> page.{% endif %}</p>
 </table>
 {% else %}
 <p class="muted">No schedules. Projects run only when started by hand or by a webhook.</p>
-{% endif %}
-{% if 'projects.manage' in me.perms %}
-<form method="post" action="/projects">
-  <fieldset>
-    <legend>Add a project</legend>
-    <label>Name <input type="text" name="name" required></label>
-    <label>Git URL <input type="text" name="git_url" required size="40"></label>
-    <label>Ref <input type="text" name="git_ref" value="main" required></label>
-    <label>Target schema <input type="text" name="target_schema" required pattern="[a-z_][a-z0-9_]*"></label>
-    <button>Add project</button>
-  </fieldset>
-</form>
-{% if projects %}
-<form method="post" action="/schedules">
-  <fieldset>
-    <legend>Add a schedule</legend>
-    <label>Project <select name="project_id">{% for p in projects %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}</select></label>
-    <label>Cron <input type="text" name="cron" placeholder="0 2 * * *" required></label>
-    <button>Add schedule</button>
-  </fieldset>
-</form>
-{% endif %}
 {% endif %}
 {% endblock %}

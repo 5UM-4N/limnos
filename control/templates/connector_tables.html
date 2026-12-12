@@ -4,7 +4,7 @@
 <h1>Tables of <code>{{ connector.name }}</code></h1>
 <p class="muted">What the login <code>{{ connector.options.user }}</code> can read in {{ connector.options.database }}{% if connector.options.schema %},
 schema {{ connector.options.schema }}{% endif %}, listed just now from here with that login. Pick the tables to mount: roles that may read
-<code>{{ connector.name }}</code> (on the <a href="/roles">Roles</a> page) can then read only those, through the gateway. The Quack servers
+<code>{{ connector.name }}</code> (on the <a href="/roles">Roles</a> page) can then read only those, through the coordinator. The workers
 pick up a change within half a minute, without a restart. <a href="/connectors/{{ connector.id }}">Edit the connector</a>.</p>
 {% if error %}<p class="error" role="alert">Could not list its tables: {{ error }}</p>{% endif %}
 {% if gone %}<p class="warning" role="status">Picked but not readable now: {% for s, t in gone %}<code>{{ s }}.{{ t }}</code>{{ ', ' if not loop.last }}{% endfor %}.

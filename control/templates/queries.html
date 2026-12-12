@@ -22,7 +22,7 @@
 </style>{% endblock %}
 {% block main %}
 <h1>Queries</h1>
-<p class="muted">Statements run through the gateway as you, {{ me.username }}, with your roles' grants, as from any
+<p class="muted">Queries run through the coordinator as you, {{ me.username }}, with your roles' grants, as from any
 SQL client. At most {{ max_rows }} rows are shown; Download CSV gets them all.</p>
 <div class="workbench">
 <aside class="browser" aria-label="Tables and saved queries">
@@ -32,7 +32,7 @@ SQL client. At most {{ max_rows }} rows are shown; Download CSV gets them all.</
     <li><a href="/queries?saved={{ s.id }}" title="{{ s.sql | truncate(200) }}">{{ s.name }}</a>
       <form class="inline" method="post" action="/queries/saved/{{ s.id }}/delete"><button data-confirm="Delete the saved query “{{ s.name }}”?" aria-label="Delete {{ s.name }}" title="Delete">×</button></form></li>
   {% endfor %}</ul>
-  {% else %}<p class="muted">None yet: write a statement, name it and Save.</p>{% endif %}
+  {% else %}<p class="muted">None yet: write a query, name it and Save.</p>{% endif %}
   <h2>Tables you can read</h2>
   {% if tables_error %}<p class="muted">Couldn't list them: {{ tables_error }}</p>
   {% elif tables %}
@@ -81,8 +81,8 @@ SQL client. At most {{ max_rows }} rows are shown; Download CSV gets them all.</
 </table>
 {% endif %}
 <h2>History</h2>
-<p class="muted">{% if everyone %}Everyone's statements{% else %}Your statements{% endif %} through the gateway, from any
-SQL client and this page, newest first: the latest {{ history | length }}. Each gateway writes them every few seconds,
+<p class="muted">{% if everyone %}Everyone's queries{% else %}Your queries{% endif %} through the coordinator, from any
+SQL client and this page, newest first: the latest {{ history | length }}. Each coordinator writes them every few seconds,
 and they are kept for {{ keep_days }} days.</p>
 {% if history %}
 <table data-table>
@@ -98,7 +98,7 @@ and they are kept for {{ keep_days }} days.</p>
   </tbody>
 </table>
 {% else %}
-<p class="muted">No statements yet. Run one above, or connect any SQL client with a <a href="/tokens">token</a>.</p>
+<p class="muted">No queries yet. Run one above, or connect any SQL client with a <a href="/tokens">token</a>.</p>
 {% endif %}
 {% endblock %}
 {% block scripts %}{% include "tables.html" %}{% endblock %}
