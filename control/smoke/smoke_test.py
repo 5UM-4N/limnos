@@ -419,14 +419,18 @@ check("so is a revoked personal token", status == 401, body)
 
 _, body = admin.get("/lake")
 tables = {(t["schema_name"], t["table_name"]) for t in body["tables"]}
-check("the lake page lists the project's seed table and models",
+check("the old Lake address lands on the Data explorer, which lists the project's seed table and models",
       {("smoke_control", "raw_orders"), ("smoke_control", "customer_totals")} <= tables, sorted(tables)[:6])
-_, body = admin.get("/lake/smoke_control/raw_orders")
-check("the table's snapshots are listed", len(body["snapshots"]) >= 1 and not body["error"], body)
+_, body = admin.get("/data/lake/smoke_control/raw_orders")
+check("the table's snapshots and columns are listed", len(body["snapshots"]) >= 1 and not body["error"]
+      and body["columns"], body)
 status, page = admin.get("/lake/smoke_control/raw_orders", html=True)
-check("the table page renders its snapshots", status == 200 and "tables created" in page, status)
-status, _ = admin.get("/lake/smoke_control/no_such_table")
+check("the old table address opens its History tab", status == 200 and "tables created" in page, status)
+status, _ = admin.get("/data/lake/smoke_control/no_such_table")
 check("an unknown table is a 404", status == 404, status)
+_, body = admin.get("/data/lake/smoke_control/customer_totals?tab=lineage")
+check("a model's lineage comes from the latest run that built it",
+      any(n["name"] == "stg_orders" for n in (body.get("lineage") or {}).get("upstream", [])), body.get("lineage") or body)
 
 _, body = admin.get("/settings")
 quack_version = (body["quack"].get("version") or [{}])[0].get("v", "")
@@ -545,8 +549,8 @@ check("the users page lists invites and their state",
 print("Viewer:")
 viewer = Browser()
 viewer.sign_in(f"viewer-{SUFFIX}", viewer_pw)
-for path in ("/", "/workers", "/projects", "/runs", f"/runs/{runs['broken']}", "/lake", "/lake/smoke_control/raw_orders",
-             "/catalog"):
+for path in ("/", "/workers", "/projects", "/runs", f"/runs/{runs['broken']}", "/data", "/data/lake",
+             "/data/lake/smoke_control/raw_orders?tab=permissions", "/lake", "/catalog"):
     status, _ = viewer.get(path)
     check(f"the viewer can read {path}", status == 200, status)
 attempts = [
@@ -790,6 +794,18 @@ works("a ticket the client made up runs as a checked statement",
       lambda: forged(token, "SELECT count(*) AS n FROM lake.smoke_control.raw_orders"), lambda got: got[0]["n"] > 0)
 refused("a made-up ticket for an ungranted table is refused",
         lambda: forged(token, "SELECT * FROM lake.smoke_control_broken.raw_orders"), "no read grant")
+
+print("Data explorer:")
+_, body = analyst.get("/data/lake/smoke_control/raw_orders?tab=preview")
+check("a granted table's preview runs as the user", body.get("readable") and body["columns"] and not body["preview_error"]
+      and (body.get("preview") or {}).get("rows"), body)
+_, body = analyst.get("/data/lake/smoke_control_broken/raw_orders?tab=preview")
+check("an ungranted table shows no columns, and its preview is refused by the coordinator",
+      body.get("readable") is False and body["columns"] == [] and "no read grant" in (body["preview_error"] or ""), body)
+_, body = analyst.get("/data")
+shown = {(c["schema"], c["table"]) for c in body.get("columns", []) if c["catalog"] == "lake"}
+check("⌘K's columns are only those of tables the user may read",
+      ("smoke_control", "raw_orders") in shown and not any(s == "smoke_control_broken" for s, _ in shown), sorted(shown)[:4])
 
 print("Queries page:")
 status, body = analyst.post("/queries", sql="SELECT count(*) AS n FROM lake.smoke_control.raw_orders")

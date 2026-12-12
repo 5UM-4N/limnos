@@ -27,7 +27,7 @@
     {% for group, links in [
          ('', [('/', 'Home', true)]),
          ('SQL', [('/queries', 'Queries', 'sql.run' in me.perms), ('/connect', 'Connect a client', 'sql.run' in me.perms)]),
-         ('Data', [('/lake', 'Lake', true), ('/catalog', 'Sources', true)]),
+         ('Data', [('/data', 'Explorer', true)]),
          ('Pipelines', [('/projects', 'dbt projects', true), ('/runs', 'Runs', true)]),
          ('Compute', [('/workers', 'Workers', true)]),
          ('Admin', [('/users', 'Users', 'users.manage' in me.perms), ('/roles', 'Roles', 'users.manage' in me.perms),
@@ -96,15 +96,21 @@
   document.addEventListener('submit', e => { const m = e.submitter && e.submitter.dataset.confirm; if (m && !confirm(m)) e.preventDefault(); });
 </script>
 {% if me %}<script>
-  // Go to (⌘K or Ctrl+K): jump to a page from the sidebar, a lake table, or a run by its number.
+  // Go to (⌘K or Ctrl+K): jump to a page from the sidebar, a table or column in the Data explorer, or a run by its number.
   (() => {
     const dlg = document.getElementById('palette'), input = dlg.querySelector('input'), list = dlg.querySelector('ul');
     const items = [...document.querySelectorAll('.sidebar nav a')].map(a => ({label: a.textContent.trim(), hint: 'Page', href: a.getAttribute('href')}));
     let tables, shown = [], at = 0;
-    const loadTables = () => tables ??= fetch('/lake', {headers: {Accept: 'application/json'}})
-      .then(r => r.ok ? r.json() : {tables: []}).catch(() => ({tables: []}))
-      .then(d => (d.tables || []).filter(t => t.kind === 'table').map(t => ({label: `${t.schema_name}.${t.table_name}`, hint: 'Table',
-        href: `/lake/${encodeURIComponent(t.schema_name)}/${encodeURIComponent(t.table_name)}`})))
+    const at3 = (c, s, t) => `/data/${[c, s, t].map(encodeURIComponent).join('/')}`;
+    const loadTables = () => tables ??= fetch('/data', {headers: {Accept: 'application/json'}})
+      .then(r => r.ok ? r.json() : {}).catch(() => ({}))
+      .then(d => [].concat(
+        (d.tables || []).map(t => ({label: `${t.schema_name}.${t.table_name}`, hint: t.kind === 'view' ? 'View' : 'Table',
+          href: at3('lake', t.schema_name, t.table_name)})),
+        (d.sources || []).flatMap(s => (s.tables || []).map(t => ({label: `${s.name}.${t.schema}.${t.name}`, hint: 'Source table',
+          href: at3(s.name, t.schema, t.name)}))),
+        (d.columns || []).map(c => ({label: `${c.column} in ${c.catalog === 'lake' ? '' : c.catalog + '.'}${c.schema}.${c.table}`,
+          hint: 'Column', href: at3(c.catalog, c.schema, c.table) + '?tab=columns'}))))
       .then(t => (tables = t, render(), t));
     function render() {
       const q = input.value.trim().toLowerCase(), run = q.match(/^#?(\d+)$/);

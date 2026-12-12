@@ -223,6 +223,20 @@ details.menu label { display: flex; align-items: center; justify-content: space-
 .spark { display: block; width: 100%; height: 20px; margin-top: var(--dh-s1); }
 .spark polyline { fill: none; stroke: var(--dh-accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 
+/* ---------- Data explorer: the catalog tree beside the page ---------- */
+.data-layout { display: grid; grid-template-columns: minmax(12rem, 16rem) minmax(0, 1fr); gap: var(--dh-s6); align-items: start; }
+@media (max-width: 52rem) { .data-layout { grid-template-columns: minmax(0, 1fr); } }
+.tree { position: sticky; top: var(--dh-s4); max-height: calc(100vh - 6rem); overflow: auto; font-size: var(--dh-small);
+  padding: var(--dh-s2) var(--dh-s3); background: var(--dh-surface); border: 1px solid var(--dh-line); border-radius: var(--dh-radius); }
+.tree details details { margin-left: var(--dh-s3); }
+.tree summary { cursor: pointer; min-height: 1.75rem; display: list-item; }
+.tree ul { list-style: none; margin: 0 0 0 var(--dh-s4); padding: 0; }
+.tree li a { display: inline-block; min-height: 1.5rem; }
+.tree a[aria-current] { font-weight: 600; color: var(--dh-accent); }
+.tree p { margin: var(--dh-s1) 0 var(--dh-s1) var(--dh-s4); }
+.tree .tree-group { margin: var(--dh-s3) 0 var(--dh-s1); font-size: var(--dh-small); text-transform: uppercase; letter-spacing: .04em; color: var(--dh-muted); }
+.tree-add { display: inline-block; margin-top: var(--dh-s2); }
+
 /* ---------- Home: what needs attention and recent work, side by side ---------- */
 .home-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 0 var(--dh-s6); }
 ul.list { list-style: none; margin: var(--dh-s2) 0 0; padding: var(--dh-s1) var(--dh-s4); background: var(--dh-surface);
