@@ -1598,9 +1598,11 @@ def manifest_graph(prefix):
     for uid, n in nodes.items():
         kind = n["resource_type"]
         name = f"{n['source_name']}.{n['name']}" if kind == "source" else n["name"]
-        table = (n.get("config") or {}).get("materialized") not in ("view", "ephemeral") and n.get("database") == "lake"
+        table = (n.get("config") or {}).get("materialized") != "ephemeral" and n.get("database") == "lake"  # views have pages too
         boxes.append({"uid": uid, "kind": kind, "x": at[uid][0], "y": at[uid][1], "tests": tested.get(uid, []),
                       "parents": parents[uid], "name": name,
+                      "relation": f"{n['schema']}.{n.get('identifier') or n.get('alias') or n['name']}".lower()
+                                  if n.get("database") == "lake" else None,  # what it builds in the lake, view or table
                       "label": name if len(name) <= 22 else name[:21] + "…",  # what fits in a box at 12px mono
                       "href": f"/data/lake/{quote(n['schema'], safe='')}/{quote(n.get('identifier') or n.get('alias') or n['name'], safe='')}"
                               if table else None})
@@ -1834,7 +1836,7 @@ def data_table(request: Request, conn: DB, catalog: str, schema: str, table: str
 def table_lineage(conn, user, schema, table):
     """What the table is built from and what is built from it, from the manifest of the latest finished run, of any
     project whose run artifacts the user may see, that built it. (None, None) when no such run built it."""
-    href = f"/data/lake/{quote(schema, safe='')}/{quote(table, safe='')}"
+    relation = f"{schema}.{table}".lower()
     for r in conn.execute("SELECT DISTINCT ON (r.project_id) r.id, r.project_id, r.artifact_prefix, r.finished_at, "
                           "p.name AS project, p.target_schema FROM control.runs r JOIN control.projects p ON p.id = r.project_id "
                           "WHERE r.status IN ('success', 'failed') AND 'manifest.json' = ANY (r.artifacts) "
@@ -1848,7 +1850,7 @@ def table_lineage(conn, user, schema, table):
         except (OSError, ValueError, KeyError) as e:
             return None, f"run #{r['id']}: " + (str(e).splitlines()[0] if str(e) else type(e).__name__)
         boxes = {b["uid"]: b for b in graph["boxes"]}
-        me = next((b for b in graph["boxes"] if b["href"] == href), None)
+        me = next((b for b in graph["boxes"] if b["relation"] == relation), None)
         if me:
             return {"run": r["id"], "project": r["project"], "finished_at": r["finished_at"], "node": me["name"],
                     "upstream": [boxes[p] for p in me["parents"]],
