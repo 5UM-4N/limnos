@@ -7,9 +7,9 @@ schema {{ connector.options.schema }}{% endif %}, listed just now from here with
 <code>{{ connector.name }}</code> (on the <a href="/roles">Roles</a> page) can then read only those, through the gateway. The Quack servers
 pick up a change within half a minute, without a restart. <a href="/connectors/{{ connector.id }}">Edit the connector</a>.</p>
 {% if error %}<p class="error" role="alert">Could not list its tables: {{ error }}</p>{% endif %}
-{% if gone %}<p class="error">Picked but not readable now: {% for s, t in gone %}<code>{{ s }}.{{ t }}</code>{{ ', ' if not loop.last }}{% endfor %}.
+{% if gone %}<p class="warning" role="status">Picked but not readable now: {% for s, t in gone %}<code>{{ s }}.{{ t }}</code>{{ ', ' if not loop.last }}{% endfor %}.
 They stay picked, and are mounted again if they come back.</p>{% endif %}
-{% if more %}<p class="error">The login can read more than {{ tables|length }} tables: only the first are listed. Mount them all, or give the
+{% if more %}<p class="warning" role="status">The login can read more than {{ tables|length }} tables: only the first are listed. Mount them all, or give the
 connector a schema.</p>{% endif %}
 {% if not error %}
 <form method="post">

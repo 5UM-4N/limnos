@@ -92,3 +92,58 @@ to upgrade, replace it the same way and update the version in its name and in `t
 - Text meets WCAG AA contrast on every surface in both themes; muted text is 8.6:1 (dark) and 5.9:1 (light) on the canvas.
 - Below 48rem the sidebar becomes one scrolling row of pages above the content, and tables scroll sideways
   inside their panel instead of widening the page.
+
+## Product standards
+
+Rules every page meets, so the panel reads like the data tools people already know (Snowsight, Databricks SQL,
+BigQuery, dbt Cloud). Pages built before these rules are being brought in line in phases; a new page follows them now.
+`python3 control/check_templates.py` (run in CI) checks the ones a page can break silently: no `colspan` rows, a
+`data-table` has `<thead>` and `<tbody>`, and every `p.error` or `div.error` has `role="alert"`.
+
+- **Navigation by job.** Sidebar groups: Home; SQL (editor, query history, connecting a client); Data (explorer,
+  sources); Pipelines (dbt projects, runs); Compute (workers); Admin (users and roles, tokens, audit log, settings).
+  Two levels at most: a sidebar page, then tabs inside it. Every object (table, query, run, user, source, worker) has
+  its own URL and can be reached from Go to.
+- **Page anatomy.** Breadcrumbs, then the title with its status badge, a one-line description (at most 120
+  characters), the main action at the top right, tabs, then the content. Longer explanation goes in a closed
+  `<details>` ("How this works") under the description, or in these docs. Creating something opens its own page,
+  not a form under the list.
+- **Words.** One name per thing, from the glossary below, in the UI, the docs and error messages alike. Sentence
+  case. A button is a verb naming its object: "Add source", "Revoke token".
+- **Lists.** Every list is a filterable table (see Tables). Its first column is the object's name, linked to its
+  page. Row actions sit in one last column, two at most. Numbers are right-aligned with thousands separators; sizes
+  in KiB, MiB, GiB; durations as 1h 4m.
+- **States.** Five, each designed:
+  - empty: what would be here and how to add it, as a sentence in place of the table;
+  - loading: anything slower than a second shows progress ("Running · 2.4 s", with Cancel where it can be cancelled);
+  - error: what failed, the likely cause and what to do, with the raw message after it;
+  - stale or degraded: a page that refreshes itself says when it last did and offers Pause; degraded but working is
+    a `warning`;
+  - no access: name the grant that's missing and who can give it.
+- **Status words.** queued, running, succeeded, failed, cancelled, warning, disabled, unknown. Each is a badge with
+  its word; amber is for running and attention only, red for failed only. Today's `success`, `ok`, `up`, `enabled`
+  and `mounted` all mean succeeded and are shown with the `success` class; they are renamed as their pages move to
+  this list.
+- **Forms.** Label above the field, help under it, a server error next to the field it concerns, and what was typed
+  kept after an error. What can't be undone asks first and names the object and the consequence.
+- **Time.** Stored and sorted in UTC. A table's time columns say "(UTC)" in their header until a page carries one
+  "Times in UTC" note; relative within a week, with the exact time on hover (see Dates).
+- **Accessibility.** As below: AA contrast, 44px controls, visible focus, a skip link, reduced motion. A region that
+  refreshes itself announces only a one-line summary (`aria-live="polite"`), never a whole table.
+
+## Glossary
+
+| On screen | In the code | Means |
+| --- | --- | --- |
+| Worker | Quack server (`quack/`) | A DuckDB server that runs queries; shown as "Worker", with "Quack server" beside it where that helps |
+| Coordinator | gateway (`gateway/`) | The Flight SQL entry point: checks grants, queues statements and sends them to workers |
+| dbt runner | dbt worker (`worker/`) | A process that takes one dbt run at a time |
+| Query | statement | One SQL statement, from the editor or any client |
+| Lake | DuckLake catalog `lake` | The lake's schemas and tables |
+| Source | connector with role source | An outside database mounted read-only as a catalog of the same name |
+| Destination | connector with role destination | An outside database or bucket kept for Limnos to write to |
+| dbt project | project | A Git repository of dbt models, with its schedule and webhook |
+| Run | run | One execution of a dbt project |
+| Token | SQL token, CI token | A bearer credential for clients; a CI token belongs to a project's service account |
+
+The pages still say Quack server, gateway and dbt worker; they move to these names with the navigation change.
