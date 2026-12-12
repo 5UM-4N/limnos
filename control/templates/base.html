@@ -78,6 +78,12 @@
   <ul id="palette-list" role="listbox" aria-label="Results"></ul>
 </dialog>
 {% endif %}
+<dialog id="confirm" aria-labelledby="confirm-text">
+  <form method="dialog">
+    <p id="confirm-text"></p>
+    <div class="actions"><button value="cancel" autofocus>Cancel</button><button value="ok" class="danger"></button></div>
+  </form>
+</dialog>
 <script>
   // On a phone the nav is one scrolling row: bring the current page into view.
   document.querySelector('nav [aria-current]')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
@@ -93,7 +99,20 @@
   // A top-bar menu closes on a click outside it or on Escape.
   document.addEventListener('click', e => { for (const d of document.querySelectorAll('details.menu[open]')) if (!d.contains(e.target)) d.open = false; });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') document.querySelectorAll('details.menu[open]').forEach(d => d.open = false); });
-  document.addEventListener('submit', e => { const m = e.submitter && e.submitter.dataset.confirm; if (m && !confirm(m)) e.preventDefault(); });
+  // It asks in the page, naming the object and what happens; the dialog's own button says the action again.
+  document.addEventListener('submit', e => {
+    const b = e.submitter, m = b && b.dataset.confirm, d = document.getElementById('confirm');
+    if (!m || b.dataset.confirmed || !d.showModal) { if (m && !d.showModal && !confirm(m)) e.preventDefault(); return; }
+    e.preventDefault();
+    d.querySelector('p').textContent = m;
+    d.querySelector('[value=ok]').textContent = b.textContent.trim();
+    d.returnValue = '';
+    d.onclose = () => {
+      if (d.returnValue !== 'ok') return b.focus();
+      b.dataset.confirmed = '1'; b.form.requestSubmit(b); delete b.dataset.confirmed;
+    };
+    d.showModal();
+  });
 </script>
 {% if me %}<script>
   // Go to (⌘K or Ctrl+K): jump to a page from the sidebar, a table or column in the Data explorer, or a run by its number.

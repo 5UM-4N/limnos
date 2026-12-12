@@ -366,6 +366,31 @@ check("the retry is a new run that points at the failed one", retry["retry_of"] 
 status, body = admin.post(f"/runs/{runs['good']}/retry")
 check("a successful run cannot be retried", status == 400, body)
 
+print("dbt project, user and role pages:")
+_, body = admin.get(f"/projects/{good}")
+mx = body["matrix"]
+check("a project's page has a matrix of its models and tests by its last runs, oldest first",
+      mx["runs"] and [r["id"] for r in mx["runs"]] == sorted(r["id"] for r in mx["runs"])
+      and any(r["name"] == "customer_totals" and "success" in r["cells"] for r in mx["rows"]), mx["rows"][:2])
+_, body = admin.get(f"/projects/{broken}")
+check("where the broken model shows its error", any(r["name"] == "broken_model" and "error" in r["cells"]
+                                                    for r in body["matrix"]["rows"]), body["matrix"]["rows"][:3])
+_, body = admin.get(f"/projects/{good}?tab=lineage")
+check("its Lineage tab draws the latest run's manifest", body["lineage"] and body["lineage_run"] and not body["lineage_error"],
+      body.get("lineage_error"))
+for tab in ("runs", "schedule", "lineage", "settings", "tokens"):
+    status, page = admin.get(f"/projects/{good}?tab={tab}", html=True)
+    check(f"its {tab} tab renders", status == 200 and 'aria-current="page">' in page, status)
+_, body = admin.get(f"/roles/{builder}")
+check("a role's page shows what it can read and write in the lake",
+      any(t["schema_name"] == "smoke_control" and t["privilege"] == "write" for t in body["reads"]), body["reads"][:2])
+check("and who has it", {m["username"] for m in body["members"]} == {accounts[good], accounts[broken]}, body["members"])
+_, body = admin.get(f"/users/{service_ids[accounts[good]]}")
+check("a user's page shows their roles", body["person"]["roles"] == [builder], body["person"])
+for path in (f"/roles/{builder}", f"/users/{service_ids[accounts[good]]}", "/users/new", "/roles/new", "/projects/new"):
+    status, page = admin.get(path, html=True)
+    check(f"{path} renders", status == 200 and 'id="confirm"' in page, status)
+
 print("CI with tokens:")
 status, body = admin.post(f"/projects/{good}/tokens", name=f"ci-{SUFFIX}", expires_minutes=60)
 check("a platform admin makes a CI token for the project's service account",
@@ -549,7 +574,8 @@ check("the users page lists invites and their state",
 print("Viewer:")
 viewer = Browser()
 viewer.sign_in(f"viewer-{SUFFIX}", viewer_pw)
-for path in ("/", "/workers", "/projects", "/runs", f"/runs/{runs['broken']}", "/data", "/data/lake",
+for path in ("/", "/workers", "/projects", f"/projects/{good}", f"/projects/{good}?tab=lineage", "/runs",
+             f"/runs/{runs['broken']}", "/data", "/data/lake",
              "/data/lake/smoke_control/raw_orders?tab=permissions", "/lake", "/catalog"):
     status, _ = viewer.get(path)
     check(f"the viewer can read {path}", status == 200, status)
@@ -577,10 +603,13 @@ status, body = viewer.get(f"/runs/{runs['broken']}")
 check("the viewer sees the run but not its log", status == 200 and body["run"]["log"] is None, body["run"].get("log"))
 status, body = viewer.get(f"/runs/{runs['broken']}/artifacts/run.log")
 check("the viewer cannot read the artifacts of a project they can't see", status == 403, body)
+_, body = viewer.get(f"/projects/{good}?tab=lineage")
+check("nor its lineage, which shows its SQL", not body["visible"] and "lineage" not in body, body.get("visible"))
 for label, path, form in attempts:
     status, body = viewer.post(path, **form)
     check(f"the viewer cannot {label}", status == 403, body)
-for path in ("/users", "/audit", "/roles", "/tokens", "/settings", "/queries", "/connectors", "/connect"):
+for path in ("/users", "/audit", "/roles", "/tokens", "/settings", "/queries", "/connectors", "/connect",
+             f"/users/{viewer_id}", f"/roles/{builder}", f"/projects/{good}?tab=tokens"):
     status, _ = viewer.get(path)
     check(f"the viewer cannot open {path}", status == 403, status)
 
@@ -691,6 +720,14 @@ check("invite links are logged when made, used and revoked",
        (f"sec-{SUFFIX}", "invite.revoke", f"revoked-{SUFFIX}")} <= set(entries))
 check("each accepted push is logged", entries.count(("webhook", "run.queue", f"shop-{SUFFIX}")) == 2,
       [e for e in entries if e[0] == "webhook"][:3])
+_, body = admin.get("/audit?action=invite")
+check("the audit log filters by kind of action", body["entries"] and all(e["action"].startswith("invite.") for e in body["entries"]),
+      {e["action"] for e in body["entries"]})
+_, body = admin.get(f"/audit?action=run.queue&target=shop-{SUFFIX}")
+check("and by target, linking each to its page", body["entries"] and all(
+      e["action"] == "run.queue" and e["href"] == f"/projects/{good}" for e in body["entries"]), body["entries"][:2])
+_, body = admin.get(f"/audit?actor=nobody-{SUFFIX}")
+check("a filter that matches nothing finds nothing", body["entries"] == [], body["entries"][:1])
 
 print("Phase 4: a read-only user through the gateway:")
 reader = f"reader_{SUFFIX}"
