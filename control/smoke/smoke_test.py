@@ -386,7 +386,7 @@ check("a role's page shows what it can read and write in the lake",
       any(t["schema_name"] == "smoke_control" and t["privilege"] == "write" for t in body["reads"]), body["reads"][:2])
 check("and who has it", {m["username"] for m in body["members"]} == {accounts[good], accounts[broken]}, body["members"])
 _, body = admin.get(f"/users/{service_ids[accounts[good]]}")
-check("a user's page shows their roles", body["user"]["roles"] == [builder], body["user"])
+check("a user's page shows their roles", body["person"]["roles"] == [builder], body["person"])
 for path in (f"/roles/{builder}", f"/users/{service_ids[accounts[good]]}", "/users/new", "/roles/new", "/projects/new"):
     status, page = admin.get(path, html=True)
     check(f"{path} renders", status == 200 and 'id="confirm"' in page, status)

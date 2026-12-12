@@ -1,7 +1,7 @@
 {% extends "base.html" %}
-{% block title %}{{ user.username }}{% endblock %}
+{% block title %}{{ person.username }}{% endblock %}
 {% block main %}
-{% set u = user %}
+{% set u = person %}
 <nav class="crumbs" aria-label="Breadcrumb"><a href="/users">Users</a> <span aria-hidden="true">›</span> <span aria-current="page">{{ u.username }}</span></nav>
 <div class="page-head"><h1>{{ u.username }}{% if u.disabled %} <span class="badge disabled">disabled</span>{% endif %}</h1>
   {% if u.id != me.id %}<div class="actions">

@@ -885,7 +885,7 @@ def user_detail(request: Request, conn: DB, uid: int, user=need("users.manage"))
                           "ORDER BY id DESC", [uid]).fetchall()
     events = conn.execute("SELECT at, actor, action, target, detail FROM control.audit_log "
                           "WHERE actor = %s OR target = %s ORDER BY id DESC LIMIT 50", [u["username"]] * 2).fetchall()
-    return page(request, "user.html", user, user=u, roles=all_roles(conn), tokens=tokens, events=events)
+    return page(request, "user.html", user, person=u, roles=all_roles(conn), tokens=tokens, events=events)
 
 
 def users_page(request, conn, user, invite=None):
